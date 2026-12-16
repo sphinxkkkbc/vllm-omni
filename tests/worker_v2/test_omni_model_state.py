@@ -1730,6 +1730,8 @@ def _cosy_embedding_state(mocker):
     model = SimpleNamespace(
         model_stage="cosyvoice3_talker",
         supports_prefill_token_mask=CosyVoice3Model.supports_prefill_token_mask,
+        supports_prefill_token_ranges=CosyVoice3Model.supports_prefill_token_ranges,
+        supports_input_embedding_out=CosyVoice3Model.supports_input_embedding_out,
         supports_embed_input_ids_query_start_loc=True,
         model=SimpleNamespace(
             speech_embedding=torch.nn.Embedding(10, 4),
@@ -1739,6 +1741,7 @@ def _cosy_embedding_state(mocker):
         ),
     )
     model.embed_input_ids = MethodType(CosyVoice3Model.embed_input_ids, model)
+    model.embed_decode_input_ids = MethodType(CosyVoice3Model.embed_decode_input_ids, model)
 
     def init_default(state, *_args, **_kwargs):
         state.scheduler_config = SimpleNamespace(max_num_seqs=4)
@@ -1750,7 +1753,7 @@ def _cosy_embedding_state(mocker):
     state.supports_mm_inputs = True
     state.mm_pruner = None
     state.prompt_embeds_state = None
-    state.encoder_runner = SimpleNamespace(inputs_embeds=torch.zeros(32, 4))
+    state.encoder_runner = SimpleNamespace(inputs_embeds=torch.zeros(32, 4), is_realtime=False)
     state.execute_mm_encoder = mocker.Mock()
     state.gather_mm_embeddings = mocker.Mock(return_value=([], None))
     return state
@@ -1802,14 +1805,112 @@ def test_v2_mixed_audio_prefill_excludes_decode_from_validation(mocker, decode_f
     guard = mocker.spy(cosyvoice3, "_validate_speech_token_ids")
     result = state.prepare_inputs_embeds({}, batch, SimpleNamespace())
     assert result.shape == (batch.num_tokens_after_padding, 4)
-    # The multimodal branch may call the helper on an empty slice, which
-    # returns before any device reduction. It must never validate decode ids.
-    assert all(call.args[0].numel() == 0 for call in guard.call_args_list)
+    guard.assert_not_called()
+
+
+@torch.inference_mode()
+def test_cosy_mixed_writes_live_rows_into_graph_buffer(mocker):
+    state = _cosy_embedding_state(mocker)
+    batch = _prefill_mask_batch([1, 4, 1], [4, 4, 3], [4, 0, 3], [3, 0, 1, 2, 20, 6])
+    target = state.encoder_runner.inputs_embeds.fill_(-7)
+    speech = torch.ones(1, 4)
+    state.gather_mm_embeddings.return_value = ([speech], torch.tensor([False, True, True, True, False, False]))
+    embed = mocker.spy(state.model, "embed_input_ids")
+    result = state.prepare_inputs_embeds({}, batch, SimpleNamespace())
+    assert embed.spy_return is embed.call_args.kwargs["embedding_out"]
+    assert result.data_ptr() == target.data_ptr() == embed.spy_return.data_ptr()
+    weight = state.model.model.speech_embedding.weight
+    text = state.model.model.llm.model.embed_tokens.weight
+    torch.testing.assert_close(
+        result[:6], torch.stack([weight[3], weight[8], text[20], weight[9], speech[0], weight[6]])
+    )
+    assert (target[6:] == -7).all()
+
+
+@torch.inference_mode()
+def test_cosy_decode_writes_only_real_rows_without_mm_preparation(mocker):
+    state = _cosy_embedding_state(mocker)
+    batch = _prefill_mask_batch([1, 1], [4, 8], [4, 8], [5, 2])
+    batch = replace(batch, input_ids=batch.input_ids.int())
+    target = state.encoder_runner.inputs_embeds.fill_(-7)
+    result = state.prepare_inputs_embeds({}, batch, SimpleNamespace())
+    state.execute_mm_encoder.assert_not_called()
+    state.gather_mm_embeddings.assert_not_called()
+    assert result.data_ptr() == target.data_ptr()
+    assert len(result) == batch.num_tokens_after_padding
+    torch.testing.assert_close(result[:2], state.model.model.speech_embedding.weight[[5, 2]])
+    assert (target[2:] == -7).all()
+
+
+@pytest.mark.parametrize("reason", ["encoder", "prompt", "realtime", "dtype"])
+@torch.inference_mode()
+def test_cosy_decode_keeps_generic_mm_path(mocker, reason):
+    state = _cosy_embedding_state(mocker)
+    batch = _prefill_mask_batch([1], [4], [4])
+    scheduled = {"req": [0]} if reason == "encoder" else {}
+    state.encoder_runner.is_realtime = reason == "realtime"
+    if reason == "prompt":
+        state.prompt_embeds_state = mocker.Mock()
+    if reason == "dtype":
+        state.encoder_runner.inputs_embeds = state.encoder_runner.inputs_embeds.double()
+    state.prepare_inputs_embeds(scheduled, batch, SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=None)))
+    state.execute_mm_encoder.assert_called_once_with(scheduled)
+    state.gather_mm_embeddings.assert_called_once_with(batch)
+    if reason == "prompt":
+        state.prompt_embeds_state.apply.assert_called_once()
+
+
+def test_cosy_mixed_resumed_prefill_uses_cpu_ranges(mocker):
+    state = _cosy_embedding_state(mocker)
+    mocker.patch.object(state, "_build_prefill_token_mask", side_effect=AssertionError("GPU mask"))
+    batch = _prefill_mask_batch([1, 2, 4, 1], [2, 10, 4, 2], [2, 9, 0, 2], [3, 11, 6, 0, 1, 2, 20, 5])
+    state.gather_mm_embeddings.return_value = ([torch.ones(1, 4)], torch.tensor([False] * 3 + [True] * 3 + [False] * 2))
+    with pytest.raises(ValueError, match="out of range"):
+        state.prepare_inputs_embeds({}, batch, SimpleNamespace())
+    batch.input_ids[1] = 4
+    result = state.prepare_inputs_embeds({}, batch, SimpleNamespace())
+    weight = state.model.model.speech_embedding.weight
+    torch.testing.assert_close(result[:3], weight[[3, 4, 6]])
+    torch.testing.assert_close(result[7], weight[5])
+    assert state.model._conditioning_request_rows == [2]
+
+
+@pytest.mark.parametrize("split", [0, 15, 31])
+def test_cosy_gathers_once_per_contiguous_decode_run(mocker, split):
+    state = _cosy_embedding_state(mocker)
+    state.encoder_runner.inputs_embeds = torch.zeros(40, 4)
+    ids = [3] * split + [0, 1, 2, 20] + [5] * (31 - split)
+    counts = [1] * split + [4] + [1] * (31 - split)
+    computed = [1] * 32
+    computed[split] = 0
+    batch = _prefill_mask_batch(counts, counts, computed, ids)
+    mm = torch.zeros(len(ids), dtype=torch.bool)
+    mm[split : split + 3] = True
+    state.gather_mm_embeddings.return_value = ([torch.ones(1, 4)], mm)
+    weight = state.model.model.speech_embedding.weight
+    reads = []
+
+    class Table:
+        shape = weight.shape
+
+        def __getitem__(self, idx):
+            if isinstance(idx, torch.Tensor):
+                reads.append(idx.numel())
+            return weight[idx]
+
+    state.model.model.speech_embedding = SimpleNamespace(weight=Table())
+    result = state.prepare_inputs_embeds({}, batch, SimpleNamespace())
+    assert reads == [n for n in (split, 31 - split) if n]
+    assert state.model._conditioning_request_rows == [split]
+    torch.testing.assert_close(result[:split], weight[batch.input_ids[:split]])
+    torch.testing.assert_close(result[split + 4 : len(ids)], weight[batch.input_ids[split + 4 : len(ids)]])
 
 
 def test_v2_models_without_prefill_mask_keep_embedding_contract(mocker):
     state = _cosy_embedding_state(mocker)
     state._supports_prefill_token_mask = False
+    state._supports_prefill_token_ranges = False
+    state._decode_input_embeddings = None
     state.model.embed_input_ids = mocker.Mock(return_value=torch.zeros(1, 4))
     builder = mocker.patch.object(state, "_build_prefill_token_mask", side_effect=AssertionError("unexpected mask"))
     state.prepare_inputs_embeds({}, _prefill_mask_batch([1], [4], [4]), SimpleNamespace())

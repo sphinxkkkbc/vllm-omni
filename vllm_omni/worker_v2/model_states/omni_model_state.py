@@ -125,6 +125,9 @@ class OmniModelState(DefaultModelState):
     _has_mtp = False
     preprocess_keeps_mm_inputs = False
     _supports_prefill_token_mask = False
+    _supports_prefill_token_ranges = False
+    _supports_embedding_out = False
+    _decode_input_embeddings: Callable[[torch.Tensor, torch.Tensor], bool] | None = None
     _forward_metadata_names: frozenset[str] | None = None
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> RequestLifecycleUpdate | None:
@@ -208,6 +211,9 @@ class OmniModelState(DefaultModelState):
         self.has_postprocess: bool = getattr(model, "has_postprocess", False)
         self.have_multimodal_outputs: bool = getattr(model, "have_multimodal_outputs", False)
         self._supports_prefill_token_mask = bool(getattr(model, "supports_prefill_token_mask", False))
+        self._supports_prefill_token_ranges = getattr(model, "supports_prefill_token_ranges", False) is True
+        self._supports_embedding_out = getattr(model, "supports_input_embedding_out", False) is True
+        self._decode_input_embeddings = getattr(model, "embed_decode_input_ids", None)
         self._decode_preprocess = self._resolve_decode_preprocess(model)
         self._decode_preprocess_is_identity = bool(getattr(model, "mrv2_decode_preprocess_is_identity", False))
         # Talker's codec_embedding dim may differ from hf_text_config.hidden_size; probe real dim.
@@ -445,7 +451,7 @@ class OmniModelState(DefaultModelState):
         )
 
     @staticmethod
-    def _build_prefill_token_mask(input_batch: InputBatch) -> bool | torch.Tensor:
+    def _prefill_counts(input_batch: InputBatch) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Use CPU phase metadata, including one-token and resumed prefills.
 
         Query boundaries describe the actual flattened tokens, unlike scheduled
@@ -453,8 +459,6 @@ class OmniModelState(DefaultModelState):
         within each row must be contiguous; sparse scheduling needs an explicit
         token-position-aligned mask instead.
         """
-        if not input_batch.has_prefill:
-            return False
         # These CPU arrays are already reordered into batch order. prefill_len
         # also includes safe codec output tokens replayed after preemption.
         starts = input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
@@ -467,6 +471,13 @@ class OmniModelState(DefaultModelState):
             ),
             counts,
         )
+        return starts, counts, num_prefill
+
+    @staticmethod
+    def _build_prefill_token_mask(input_batch: InputBatch) -> bool | torch.Tensor:
+        if not input_batch.has_prefill:
+            return False
+        starts, counts, num_prefill = OmniModelState._prefill_counts(input_batch)
         if not np.any(num_prefill):
             return False
         if np.array_equal(num_prefill, counts):
@@ -490,16 +501,37 @@ class OmniModelState(DefaultModelState):
             or not getattr(self.model, "supports_embed_input_ids_query_start_loc", False)
         ):
             return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+        if (
+            self._decode_input_embeddings is not None
+            and not input_batch.has_prefill
+            and not scheduled_encoder_inputs
+            and self.prompt_embeds_state is None
+            and not self.encoder_runner.is_realtime
+        ):
+            target = self.encoder_runner.inputs_embeds
+            if self._decode_input_embeddings(
+                input_batch.input_ids[: input_batch.num_tokens], target[: input_batch.num_tokens]
+            ):
+                return target[: input_batch.num_tokens_after_padding]
+
         self.execute_mm_encoder(scheduled_encoder_inputs)
         mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
+        inputs_embeds = self.encoder_runner.inputs_embeds
         kwargs: dict[str, Any] = {"multimodal_embeddings": mm_embeds, "is_multimodal": is_mm_embed}
-        if self._supports_prefill_token_mask:
+        if self._supports_prefill_token_ranges and input_batch.has_prefill:
+            # Each entry describes the prefill prefix of one unpadded row.
+            # A zero-length range leaves decode tokens out of the ID guard.
+            starts, _, counts = self._prefill_counts(input_batch)
+            kwargs["prefill_token_ranges"] = list(zip(starts[:-1].tolist(), (starts[:-1] + counts).tolist()))
+        elif self._supports_prefill_token_mask:
             kwargs["prefill_token_mask"] = self._build_prefill_token_mask(input_batch)
         if mm_embeds:
             kwargs["query_start_loc"] = input_batch.query_start_loc_np[: input_batch.num_reqs + 1].tolist()
+            if self._supports_embedding_out:
+                kwargs["embedding_out"] = inputs_embeds[: input_batch.num_tokens]
         embeds = self.model.embed_input_ids(input_batch.input_ids[: input_batch.num_tokens], **kwargs)
-        inputs_embeds = self.encoder_runner.inputs_embeds
-        inputs_embeds[: embeds.shape[0]] = embeds
+        if embeds is not kwargs.get("embedding_out"):
+            inputs_embeds[: embeds.shape[0]] = embeds
         if self.prompt_embeds_state is not None:
             self.prompt_embeds_state.apply(input_batch, req_states.num_computed_tokens.gpu, inputs_embeds)
         return inputs_embeds[: input_batch.num_tokens_after_padding]

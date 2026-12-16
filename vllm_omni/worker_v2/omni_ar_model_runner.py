@@ -13,7 +13,7 @@ Extends ``OmniGPUModelRunner`` with:
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
@@ -303,6 +303,16 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if self.execute_model_state is None:
             return None
 
+        # Drop step-local tensors before submit wakes the Python output worker.
+        # OmniAsyncOutput owns the snapshots and copy event needed after return.
+        async_output, materialize_native = self._prepare_sampled_output(grammar_output, kv_extracted)
+        output = self._materialize_native_output(async_output) if materialize_native else async_output
+        return self._finalize_runner_output(output, idle=False)
+
+    def _prepare_sampled_output(
+        self, grammar_output: GrammarOutput | None, kv_extracted: list[str] | None
+    ) -> tuple[OmniAsyncOutput, bool]:
+        assert self.execute_model_state is not None
         input_batch = self.execute_model_state.input_batch
         hidden_states = self.execute_model_state.hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
@@ -610,8 +620,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         model_runner_output.ec_connector_output = ec_connector_output
 
         self._reserve_native_data_plane_outputs(model_runner_output)
-        output = self._materialize_native_output(async_output) if materialize_native else async_output
-        return self._finalize_runner_output(output, idle=False)
+        return async_output, materialize_native
 
     def _uses_scheduler_speculative_payload(self) -> bool:
         if not getattr(self.model_config, "async_chunk", False):
@@ -994,6 +1003,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
 # ======================================================================
 
 
+@contextmanager
+def _stream(to_stream, from_stream):
+    try:
+        torch.cuda.set_stream(to_stream)
+        yield
+    finally:
+        torch.cuda.set_stream(from_stream)
+
+
 def _async_copy_to_np(
     x: torch.Tensor,
     *,
@@ -1310,16 +1328,6 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 self._num_computed_tokens_np = np.array(computed[: self._num_reqs], dtype=np.int64, copy=True)
 
         # Perform all D2H copies on the copy stream (non-blocking).
-        import contextlib
-
-        @contextlib.contextmanager
-        def _stream(to_stream, from_stream):
-            try:
-                torch.cuda.set_stream(to_stream)
-                yield
-            finally:
-                torch.cuda.set_stream(from_stream)
-
         with _stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
             pin_memory = PIN_MEMORY

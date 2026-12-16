@@ -93,6 +93,13 @@ def _to_cpu_tensor(x: Any) -> torch.Tensor | None:
     return None
 
 
+def _next_chunk_end(state: dict[str, Any]) -> int:
+    """Number of valid codec IDs needed for the next cumulative prefix."""
+    emitted = state["emitted_token_len"]
+    pad = state["prompt_token_pad"] if emitted == 0 else 0
+    return emitted + pad + state["token_hop_len"] + state["pre_lookahead_len"]
+
+
 def talker2code2wav_async_chunk(
     transfer_manager: Any,
     multimodal_output: dict[str, Any] | None,
@@ -203,18 +210,7 @@ def talker2code2wav_async_chunk(
                 token_frames.append([tok_int])
 
         length = len(token_frames)
-        if length <= 0:
-            if not finished:
-                return None
-            embed_struct = _build_prompt_embed_struct(state.get("prompt_payload", {}))
-            state["terminal_sent"] = True
-            return OmniPayloadStruct(
-                codes=CodesStruct(audio=torch.empty(0, dtype=torch.long)),
-                meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)),
-                embed=embed_struct,
-            )
-
-        emitted_token_len = int(state.get("emitted_token_len", 0))
+        emitted_token_len = state["emitted_token_len"]
         if finished and length <= emitted_token_len:
             embed_struct = _build_prompt_embed_struct(state.get("prompt_payload", {}))
             state["terminal_sent"] = True
@@ -224,24 +220,9 @@ def talker2code2wav_async_chunk(
                 embed=embed_struct,
             )
 
-        with nullcontext():
-            token_hop_len = max(1, int(state.get("token_hop_len", chunk_size)))
-            prompt_token_pad = max(0, int(state.get("prompt_token_pad", 0)))
-            pre_lookahead_len = max(0, int(state.get("pre_lookahead_len", pre_lookahead_len)))
-            available = max(0, length - emitted_token_len)
-            this_token_hop_len = token_hop_len + prompt_token_pad if emitted_token_len == 0 else token_hop_len
-            required = this_token_hop_len + pre_lookahead_len
-
-            if not finished:
-                if available < required:
-                    return None
-                prefix_len = emitted_token_len + required
-                token_offset = emitted_token_len
-            else:
-                if available <= 0:
-                    return None
-                prefix_len = length
-                token_offset = emitted_token_len
+        prefix_len = length if finished else _next_chunk_end(state)
+        if length < prefix_len:
+            return None
 
         with nullcontext():
             code_predictor_codes = [int(frame[0]) for frame in token_frames[:prefix_len]]
@@ -254,16 +235,16 @@ def talker2code2wav_async_chunk(
                 finished=torch.tensor(finished, dtype=torch.bool),
                 stream_finished=torch.tensor(finished, dtype=torch.bool),
                 req_id=[request_id],
-                left_context_size=token_offset,
+                left_context_size=emitted_token_len,
             ),
             embed=embed_struct,
         )
 
         if not finished:
-            state["emitted_token_len"] = emitted_token_len + this_token_hop_len
+            state["emitted_token_len"] = prefix_len - state["pre_lookahead_len"]
             state["token_hop_len"] = min(
-                int(state.get("token_max_hop_len", chunk_size)),
-                max(chunk_size, token_hop_len * int(state.get("stream_scale_factor", 1))),
+                state["token_max_hop_len"],
+                max(chunk_size, state["token_hop_len"] * state["stream_scale_factor"]),
             )
         else:
             state["terminal_sent"] = True
@@ -272,9 +253,25 @@ def talker2code2wav_async_chunk(
         return payload
 
 
+def _can_defer_token_snapshot(cached: dict[str, Any] | None, output_len: int) -> bool:
+    # Keep the first snapshot for conditioning. The raw prefix length is an
+    # upper bound on valid codec IDs: special tokens can only trigger an early
+    # check, never a late chunk. The builder catches up from seen_len.
+    state = cached.get("_cosyvoice3_async_state") if cached is not None else None
+    return state is not None and output_len < _next_chunk_end(state)
+
+
 # The processor derives new codec tokens from each complete generated prefix,
 # including decode steps without a multimodal payload and the terminal step.
 setattr(talker2code2wav_async_chunk, "_requires_full_token_history", True)
+setattr(talker2code2wav_async_chunk, "_can_defer_token_snapshot", _can_defer_token_snapshot)
+# Mixed prefill aligns these lists to the full batch. Existing decode rows
+# have exactly these four keys, all None, after the runner splits the payload.
+setattr(
+    talker2code2wav_async_chunk,
+    "_token_placeholder_keys",
+    frozenset(("embed.speech_feat", "embed.speech_token", "embed.embedding", "embed.speech_token_len")),
+)
 
 
 # ============================================================================

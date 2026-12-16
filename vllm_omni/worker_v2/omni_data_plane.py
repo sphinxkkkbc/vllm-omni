@@ -731,6 +731,10 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         }
         entries: list[tuple[Any, Any | None]] = []
         finished_req_ids: list[str] = []
+        processor = getattr(self, "_custom_process_func", None)
+        token_only_producer = bool(getattr(processor, "_requires_full_token_history", False))
+        can_defer = getattr(processor, "_can_defer_token_snapshot", None)
+        placeholder_keys = getattr(processor, "_token_placeholder_keys", None)
         for req_id in dict.fromkeys([*req_ids, *sorted(terminal_req_ids)]):
             state = self._native_requests.get(req_id)
             if state is None:
@@ -772,12 +776,26 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._drop_full_payload_token_end(req_id)
                 payload = self._materialize_full_payload_entry(accumulated)[0] if accumulated is not None else None
             if self._async_chunk and isinstance(payload, dict):
-                payload = unflatten_payload(payload)
-            token_only_producer = bool(
-                getattr(getattr(self, "_custom_process_func", None), "_requires_full_token_history", False)
-            )
-            if payload is None and not state.finished and not token_only_producer:
-                continue
+                if (
+                    placeholder_keys is not None
+                    and payload.keys() == placeholder_keys
+                    and all(value is None for value in payload.values())
+                ):
+                    payload = None
+                else:
+                    payload = unflatten_payload(payload)
+            if payload is None and not state.finished:
+                if not token_only_producer:
+                    continue
+                # The next snapshot contains all accepted tokens, including
+                # these. Never defer conditioning, segment commits or EOF.
+                if (
+                    can_defer is not None
+                    and self._async_chunk
+                    and not state.resumable
+                    and can_defer(self.request_payload.get(state.external_req_id), len(state.output_token_ids))
+                ):
+                    continue
             include_token_history = bool(
                 token_only_producer
                 or not self._async_chunk

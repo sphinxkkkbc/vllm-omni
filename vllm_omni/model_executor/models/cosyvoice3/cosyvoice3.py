@@ -272,30 +272,38 @@ _MRV2_CONDITIONING_ENTRIES = 4096
 def _generated_only_penalty_writes(state) -> None:
     """``PenaltiesState.apply_staged_writes`` that leaves the prompt unpenalized."""
     if state._new_penalties_reqs:
-        from vllm.utils.torch_utils import async_tensor_h2d
-        from vllm.v1.worker.gpu.sample.penalties import bincount
+        from vllm.v1.worker.gpu.sample.penalties import async_tensor_h2d
 
-        scratch = getattr(state, "_prompt_scratch_mask", None)
-        if scratch is None:
-            columns = max(state.prompt_bin_mask.shape[1], _PROMPT_SCRATCH_TOKENS // 32)
-            scratch = state._prompt_scratch_mask = torch.zeros(
-                state.prompt_bin_mask.shape[0], columns, dtype=torch.int32, device=state.device
+        slots = state._new_penalties_reqs
+        rows = async_tensor_h2d(slots, dtype=torch.int64, device=state.device)
+        requests = state.req_states
+        prefill_lens = requests.prefill_len.np[slots]
+        if np.array_equal(prefill_lens, requests.prompt_len.np[slots]):
+            # Fresh slots have no generated history. Don't read staged prompt
+            # tokens or force a premature flush of the runner's pending writes.
+            state.output_bin_counts.index_fill_(0, rows, 0)
+        else:
+            from vllm.v1.worker.gpu.sample.penalties import bincount
+
+            scratch = getattr(state, "_prompt_scratch_mask", None)
+            if scratch is None:
+                columns = max(state.prompt_bin_mask.shape[1], _PROMPT_SCRATCH_TOKENS // 32)
+                scratch = state._prompt_scratch_mask = torch.zeros(
+                    state.prompt_bin_mask.shape[0], columns, dtype=torch.int32, device=state.device
+                )
+            # Only resumed output tokens (between prompt_len and prefill_len)
+            # seed the counts. The staged bincount flushes before reading them.
+            bincount(
+                rows,
+                requests.all_token_ids.gpu,
+                requests.prompt_len.gpu,
+                requests.prefill_len.gpu,
+                scratch,
+                state.output_bin_counts,
+                int(prefill_lens.max()),
             )
-        rows = async_tensor_h2d(state._new_penalties_reqs, dtype=torch.int32, device=state.device)
-        prefill_lens = state.req_states.prefill_len.np[state._new_penalties_reqs]
-        # Prompt bits land in the scratch mask; resumed output tokens (between
-        # prompt_len and prefill_len) still seed the output counts.
-        bincount(
-            rows,
-            state.req_states.all_token_ids.gpu,
-            state.req_states.prompt_len.gpu,
-            state.req_states.prefill_len.gpu,
-            scratch,
-            state.output_bin_counts,
-            int(prefill_lens.max()),
-        )
-        state.prompt_bin_mask.index_fill_(0, rows.long(), 0)
-        state._new_penalties_reqs.clear()
+        state.prompt_bin_mask.index_fill_(0, rows, 0)
+        slots.clear()
     state.repetition_penalty.copy_to_uva()
     state.frequency_penalty.copy_to_uva()
     state.presence_penalty.copy_to_uva()
@@ -771,11 +779,15 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
         hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
+        # The talker only embeds speech_token. Keep the other three prompt
+        # fields on the host from collation through the CPU chunk handoff.
+        config = self.info.ctx.get_hf_config()
+        host = getattr(config, "cosyvoice3_sampler_graph", False) is True and cosyvoice3_standard_sampling(config)
         return {
-            "speech_feat": MultiModalFieldConfig.batched("audio"),
+            "speech_feat": MultiModalFieldConfig.batched("audio", keep_on_cpu=host),
             "speech_token": MultiModalFieldConfig.batched("audio"),
-            "speech_token_len": MultiModalFieldConfig.batched("audio"),
-            "embedding": MultiModalFieldConfig.batched("audio"),
+            "speech_token_len": MultiModalFieldConfig.batched("audio", keep_on_cpu=host),
+            "embedding": MultiModalFieldConfig.batched("audio", keep_on_cpu=host),
         }
 
     def _get_prompt_updates(
@@ -849,6 +861,8 @@ class CosyVoice3Model(
     requires_raw_input_tokens = True
     supports_embed_input_ids_query_start_loc = True
     supports_prefill_token_mask = True
+    supports_prefill_token_ranges = True
+    supports_input_embedding_out = True
     prefer_model_sampler = True
     model_sampler_wants_sampling_params = True
     model_sampler_can_defer_rng = True
@@ -893,6 +907,12 @@ class CosyVoice3Model(
         self.config = vllm_config.model_config.hf_config
         scheduler_config = getattr(vllm_config, "scheduler_config", None)
         self._max_num_seqs = max(1, int(getattr(scheduler_config, "max_num_seqs", 1)))
+        self._sampler_graph = (
+            getattr(self.config, "cosyvoice3_sampler_graph", False) is True
+            and not vllm_config.model_config.enforce_eager
+            and vllm_config.speculative_config is None
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+        )
         self._dspark_config = vllm_config.speculative_config
         if self._dspark_config is not None and not self._dspark_config.use_dspark():
             self._dspark_config = None
@@ -1360,6 +1380,11 @@ class CosyVoice3Model(
                 "standard" if cosyvoice3_standard_sampling(self.config) else "ras-exact-verification",
             )
             return sampler, _CosyVoice3RejectionSampler(sampler, self._dspark_config, sampler.req_states.device)
+        if getattr(self, "_sampler_graph", False) and cosyvoice3_standard_sampling(self.config):
+            from .sampler import CosyVoice3Sampler
+
+            if CosyVoice3Sampler.supports(sampler):
+                return CosyVoice3Sampler(sampler, self._max_num_seqs), None
         return None
 
     def _full_vocab_logits(self, logits: torch.Tensor) -> torch.Tensor:
@@ -1429,6 +1454,16 @@ class CosyVoice3Model(
         else:
             raise RuntimeError(f"embed_multimodal is only valid for {self.model_stage}.")
 
+    def embed_decode_input_ids(self, input_ids: torch.Tensor, out: torch.Tensor) -> bool:
+        """Write pure speech decode rows directly into the runner's static buffer."""
+        if self.model_stage != "cosyvoice3_talker" or torch.is_grad_enabled():
+            return False
+        weight = self.model.speech_embedding.weight
+        if out.dtype != weight.dtype or out.shape != (input_ids.numel(), weight.shape[1]):
+            return False
+        torch.index_select(weight, 0, input_ids, out=out)
+        return True
+
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -1437,6 +1472,8 @@ class CosyVoice3Model(
         prefill_token_mask: bool | torch.Tensor | None = None,
         scheduled_token_counts: list[int] | None = None,
         query_start_loc: Sequence[int] | None = None,
+        prefill_token_ranges: Sequence[tuple[int, int]] | None = None,
+        embedding_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.model_stage == "cosyvoice3_talker":
             num_speech_tokens = self.model.speech_embedding.weight.shape[0]
@@ -1459,8 +1496,14 @@ class CosyVoice3Model(
 
             # Decode-only steps carry no speech embeddings; checking the
             # (device) placeholder mask would synchronize every step.
-            if not multimodal_embeddings or is_multimodal is None or not torch.any(is_multimodal):
-                validate_prefill_ids(prefill_token_mask)
+            mm_mask = is_multimodal.reshape(-1).tolist() if multimodal_embeddings and is_multimodal is not None else []
+            if not any(mm_mask):
+                if prefill_token_ranges is None:
+                    validate_prefill_ids(prefill_token_mask)
+                else:
+                    for start, end in prefill_token_ranges:
+                        if end > start:
+                            _validate_speech_token_ids(input_ids[start:end], num_speech_tokens)
                 return self.model.speech_embedding.weight[input_ids]
 
             # Requests can interleave new prefills and ongoing decodes after
@@ -1491,14 +1534,11 @@ class CosyVoice3Model(
                         f"input_ids shape; got {prefill_token_mask.shape} and {input_ids.shape}."
                     )
                 prefill_token_mask = prefill_token_mask.to(device=input_ids.device, dtype=torch.bool)
-            mm_mask = is_multimodal.reshape(-1).tolist()
             if len(mm_mask) != total_tokens:
                 raise ValueError("CosyVoice3 multimodal token mask must match input_ids length")
             # Conditioning contains prefill rows only, whereas the downstream
             # payload splitter indexes the full (prefill + decode) request batch.
-            self._conditioning_request_rows = [
-                i for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])) if any(mm_mask[start:end])
-            ]
+            self._conditioning_request_rows = []
             self._conditioning_request_count = len(boundaries) - 1
             self._mrv2_step_conditioning = []
 
@@ -1507,16 +1547,26 @@ class CosyVoice3Model(
             task_id = self.model.speech_embedding.weight[self.model.task_id].reshape(1, -1)
             segments = []
             mm_index = 0
-            for start, end in zip(boundaries, boundaries[1:]):
+            # Gather each contiguous speech-only run once, preserving interleaved
+            # audio prompts and their conditioning order.
+            speech_start = 0
+            for row, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
                 request_mask = mm_mask[start:end]
                 if not any(request_mask):
-                    if prefill_token_mask is not False:
+                    if prefill_token_ranges is not None:
+                        lo, hi = prefill_token_ranges[row]
+                        if lo < hi:
+                            _validate_speech_token_ids(input_ids[lo:hi], num_speech_tokens)
+                    elif prefill_token_mask is not False:
                         request_ids = input_ids[start:end]
                         if isinstance(prefill_token_mask, torch.Tensor):
                             request_ids = request_ids[prefill_token_mask[start:end]]
                         _validate_speech_token_ids(request_ids, num_speech_tokens)
-                    segments.append(self.model.speech_embedding.weight[input_ids[start:end]])
                     continue
+                if speech_start < start:
+                    segments.append(self.model.speech_embedding.weight[input_ids[speech_start:start]])
+                self._conditioning_request_rows.append(row)
+                speech_start = end
                 if multimodal_embeddings is None or mm_index >= len(multimodal_embeddings):
                     raise ValueError("CosyVoice3 prefill is missing its speech embedding")
                 speech = multimodal_embeddings[mm_index]
@@ -1535,8 +1585,17 @@ class CosyVoice3Model(
                 if request_mask != [True] * prefix_len + [False] * (end - start - prefix_len):
                     raise ValueError("CosyVoice3 requires a complete prefill block within each request boundary")
                 segments.extend((sos, text_embeds[start + prefix_len : end], task_id, speech))
+            if speech_start < total_tokens:
+                segments.append(self.model.speech_embedding.weight[input_ids[speech_start:]])
             if mm_index != len(multimodal_embeddings):
                 raise ValueError("CosyVoice3 speech embeddings must match prefill requests one to one")
+            if (
+                embedding_out is not None
+                and not torch.is_grad_enabled()
+                and embedding_out.shape == text_embeds.shape
+                and all(t.dtype == embedding_out.dtype for t in segments)
+            ):
+                return torch.cat(segments, dim=0, out=embedding_out)
             return torch.cat(segments, dim=0)
         elif self.model_stage == "cosyvoice3_code2wav":
             assert input_ids.dim() == 1

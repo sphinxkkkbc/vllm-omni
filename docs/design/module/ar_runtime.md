@@ -228,6 +228,22 @@ prefix. Retained GPU storage is bounded by each slot's largest payload rather
 than accumulating a buffer for every prefill length; published CPU outputs
 own their storage independently of subsequent slot reuse.
 
+## CosyVoice3 single-token decode
+
+The opt-in MRv2 standard sampler graph keeps its parameter addresses stable
+across request admission and slot reuse. Stock processors write their scalar
+fields into typed views of one host allocation. A single aligned upload at
+the end of the staging pass publishes those fields for both graph replay and
+eager fallback. New prompts start with empty penalty statistics; resumed
+requests still count generated history.
+Unseeded FlashInfer draws run outside the graph on real rows only.
+
+Mixed CosyVoice3 embeddings can be concatenated directly into the live prefix
+of the runner's input buffer; the padded tail is not an output row.
+For the standard sampler graph configuration, the talker keeps prompt
+features, speaker vectors and reference lengths on the CPU for chunk output.
+Only the reference speech IDs are needed for embedding on the accelerator.
+
 ## Request-local model errors
 
 MRV2 model states can return an owned, step-local failure mask from

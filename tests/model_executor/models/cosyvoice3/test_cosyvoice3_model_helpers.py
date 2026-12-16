@@ -809,6 +809,26 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
         model._align_prompt_conditioning(conditioning[:-1])
 
 
+@pytest.mark.parametrize(
+    "graph,mode,host", [(True, "standard", True), (False, "standard", False), (True, "ras", False)]
+)
+def test_talker_conditioning_collation_keeps_only_forwarded_fields_on_host(graph, mode, host):
+    from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import CosyVoice3MultiModalProcessor
+
+    config = SimpleNamespace(cosyvoice3_sampler_graph=graph, cosyvoice3_sampling_mode=mode)
+    processor = SimpleNamespace(info=SimpleNamespace(ctx=SimpleNamespace(get_hf_config=lambda: config)))
+    fields = CosyVoice3MultiModalProcessor._get_mm_fields_config(processor, {}, {})
+    # A meta destination exercises vLLM's device routing without requiring CUDA.
+    for name, spec in fields.items():
+        values = torch.arange(8).reshape(2, 4)
+        elems = spec.field.build_elems("audio", name, values)
+        batch = spec.field.reduce_data(list(elems), device=torch.device("meta"))
+        if host and name != "speech_token":
+            torch.testing.assert_close(batch, values)
+        else:
+            assert batch.device.type == "meta"
+
+
 def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
     model = _make_talker_model()
     speech = nn.Embedding.from_pretrained(torch.arange(100 * 4, dtype=torch.float32).reshape(100, 4))

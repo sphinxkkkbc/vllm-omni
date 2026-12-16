@@ -62,6 +62,7 @@ def _bare_plane(*, delivery_timeout_s=1.0, shutdown_timeout_s=1.0):
         _async_chunk=True,
         _can_send=True,
         _pending_full_payload_send={},
+        _send_side_request_payload={},
         _put_req_chunk=defaultdict(int),
         _ramp_chunk_count=defaultdict(int),
         _delivery_manager=OmniDeliveryManager(
@@ -466,6 +467,76 @@ def test_async_token_producer_opts_into_full_token_history(plane, model_type, te
     assert payload is None
     assert snapshot.all_token_ids == [10, 11, 21]
     assert snapshot.is_finished() is terminal
+
+
+def test_cosyvoice3_defers_token_only_snapshots_until_chunk_or_terminal(raw_plane, monkeypatch):
+    import numpy as np
+
+    from vllm_omni.model_executor.stage_input_processors.cosyvoice3 import talker2code2wav_async_chunk
+    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+
+    plane = raw_plane
+    plane._custom_process_func = talker2code2wav_async_chunk
+    plane._omni_connector = SimpleNamespace(config={"codec_chunk_frames": 2, "codec_pre_lookahead_frames": 1})
+    plane._request_ids_mapping = {}
+    plane._code_prompt_token_ids = defaultdict(list)
+    monkeypatch.setattr(plane, "is_data_transfer_rank", lambda: True)
+    snapshots = []
+    chunks = []
+
+    def publish(entries, **kwargs):
+        snapshots.append([req.external_req_id for req, _ in entries])
+        chunks.extend(payload for _, payload in entries if payload is not None)
+        return sum(payload is not None for _, payload in entries)
+
+    monkeypatch.setattr(plane, "_publish_chunk_cohort", publish)
+    for rid in ("a", "b"):
+        request = _new_request(rid, f"ext-{rid}")
+        request.resumable = False
+        request.additional_information = None
+        plane.register_request(request)
+
+    def step(tokens, outputs=None):
+        plane.reserve_outputs(list(tokens))
+        plane.complete_outputs(
+            req_ids=list(tokens), inter_stage_outputs=outputs, sampled_token_ids=list(tokens.values())
+        )
+
+    prompt = torch.tensor([[101, 102, 103]])
+    step({"a": [1], "b": [21]}, [{"embed.speech_token": prompt}, None])
+    rows, _ = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+        {"embed": {key: [None, None] for key in ("speech_feat", "speech_token", "embedding", "speech_token_len")}},
+        np.array([0, 1, 3]),
+        np.array([1, 2]),
+        2,
+        3,
+    )
+    assert rows and all(row and len(row) == 4 for row in rows)
+    step({"b": [22], "a": [2, 3]}, rows)
+    assert snapshots == [["ext-a", "ext-b"]]
+    assert not plane._native_outputs_in_flight
+    # A needs a padding frame; the invalid token can't satisfy its lookahead.
+    step({"b": [23], "a": [6561]})
+    assert len(chunks) == 1 and chunks[0].codes.audio.tolist() == [21, 22, 23]
+    step({"a": [4], "b": [24]})
+    assert snapshots[-1] == ["ext-a"]
+    assert chunks[1].codes.audio.tolist() == [1, 2, 3, 4]
+    torch.testing.assert_close(chunks[1].embed.speech_token, prompt)
+
+    plane.reserve_outputs(["b"])
+    assert plane.request_terminal({"b"}) == 0
+    assert _complete(plane, [None], token=25, req="b") == 1
+    assert chunks[2].codes.audio.tolist() == [21, 22, 23, 24, 25]
+    assert chunks[2].meta.left_context_size == 2 and chunks[2].meta.finished.item()
+    step({"a": [5, 6, 7]})
+    assert len(chunks) == 3
+    step({"a": [8]})
+    assert chunks[3].codes.audio.tolist() == list(range(1, 9))
+    assert chunks[3].meta.left_context_size == 3
+    assert chunks[3].embed.speech_token is chunks[1].embed.speech_token
+    assert plane.request_terminal({"a"}) == 1
+    assert chunks[4].meta.left_context_size == 7 and chunks[4].meta.finished.item()
+    assert not plane._native_requests and not plane._native_outputs_in_flight
 
 
 @pytest.mark.parametrize("model_type", ["audex", "step_audio2", "nemotron_voicechat"])
