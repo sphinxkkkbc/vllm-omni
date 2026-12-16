@@ -15,7 +15,7 @@ from vllm.v1.worker.gpu.sample.penalties import PenaltiesState, apply_penalties
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 from vllm_omni.utils.device_copy import DeviceStager
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
+from vllm_omni.worker_v2.omni_sampler import OmniSampler, OmniSamplingOutput, StagedSamplerOutput
 
 logger = init_logger(__name__)
 
@@ -46,9 +46,14 @@ class _PackedField:
 class CosyVoice3Sampler(OmniSampler):
     """Capture preprocessing and position-seeded draws. FlashInfer draws only on real rows.
 
-    The runner retains ownership of LM projection, grammar, D2H and post_update.
+    The optional native step can project the unmodified talker hidden states.
+    The runner retains ownership of grammar, output ordering and post_update.
     The sampler's request slots can be reordered or reused between two replays.
     """
+
+    supports_static_decode_inputs = True
+    supports_async_sampling = True
+    native_head: torch.nn.Linear | None = None
 
     @staticmethod
     def supports(base: Sampler) -> bool:
@@ -66,6 +71,7 @@ class CosyVoice3Sampler(OmniSampler):
     def __init__(self, base: Sampler, limit: int):
         super().__init__(base)
         self.limit = limit
+        self.native = None
         states = base.sampling_states
         self.eligible = np.zeros(states.max_num_reqs, dtype=bool)
         self.graphs = {}
@@ -212,48 +218,134 @@ class CosyVoice3Sampler(OmniSampler):
             self.mapping[n:rows].copy_(idx[:1].expand(rows - n))
         self.positions[:n].copy_(positions)
 
+    def enable_native_step(self, head: torch.nn.Module) -> None:
+        if (
+            type(head) is torch.nn.Linear
+            and head.bias is None
+            and head.out_features == self.logits.shape[1]
+            and head.weight.device == self.logits.device
+            and not head._forward_hooks
+            and not head._forward_pre_hooks
+        ):
+            self.native_head = head
+            logger.info("Enabled native CosyVoice3 speech projection and sampling")
+
+    def _eligible_rows(self, input_batch: InputBatch) -> bool:
+        base = self.base_sampler
+        n = input_batch.num_reqs
+        ids = input_batch.idx_mapping_np
+        return (
+            0 < n <= self.limit
+            and not input_batch.num_draft_tokens
+            and input_batch.expanded_idx_mapping is input_batch.idx_mapping
+            and not (ids < 0).any()
+            and self.eligible[ids].all()
+            and base.get_logprobs_dims(ids) is None
+        )
+
+    def _eligible(self, input_batch: InputBatch) -> bool:
+        return self._eligible_rows(input_batch) and not torch.cuda.is_current_stream_capturing()
+
+    def native_rows_eligible(self, input_batch: InputBatch) -> bool:
+        return self._eligible_rows(input_batch) and not self.base_sampler.sampling_states.any_explicit_seed(
+            input_batch.idx_mapping_np
+        )
+
+    def native_batch(self, hidden: torch.Tensor, input_batch: InputBatch):
+        """Check eligibility before consuming conditioning or reserving RNG."""
+        head = self.native_head
+        n = input_batch.num_reqs
+        if (
+            head is None
+            or self.native is None
+            or n not in self.native.batches
+            or hidden.ndim != 2
+            or hidden.shape[1] != head.in_features
+            or hidden.dtype != head.weight.dtype
+            or input_batch.logits_indices.shape != (n,)
+            or (not getattr(input_batch, "native_rows_ready", False) and not self.native_rows_eligible(input_batch))
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        return self.native.batches[n]
+
+    def sample_raw_hidden(self, hidden: torch.Tensor, input_batch: InputBatch) -> OmniSamplingOutput | None:
+        """make_omni_output only attaches conditioning; it never changes the talker hidden states."""
+        native = self.native_batch(hidden, input_batch)
+        if native is None:
+            return None
+        head = self.native_head
+        assert head is not None
+        n = input_batch.num_reqs
+        decode = not input_batch.has_prefill and input_batch.num_tokens == n
+        prepared = getattr(input_batch, "prepared", None)
+        staged = decode and prepared is not None and prepared.sampler is self
+        sampled, snapshot = native.draw_hidden(hidden, head.weight, input_batch, staged)
+        count, rejected = self._counts(input_batch, decode)
+        result = StagedSamplerOutput(
+            sampled,
+            None,
+            None,
+            count,
+            rejected,
+            sampled_token_ids_cpu=snapshot,
+            decode_update=native.update if decode else None,
+            from_hidden=True,
+        )
+        return OmniSamplingOutput(result, count, rejected)
+
+    def _counts(self, input_batch: InputBatch, decode: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        n = input_batch.num_reqs
+        if decode:
+            # No partial prefills or drafts. post_update only reads these.
+            return self.ones[:n], self.zeros[:n]
+        return get_num_sampled_and_rejected(
+            input_batch.seq_lens.new_ones(n),
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.base_sampler.req_states.prefill_len.gpu,
+        )
+
     def __call__(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
         base = self.base_sampler
         n = input_batch.num_reqs
         ids = input_batch.idx_mapping_np
-        if (
-            not 0 < n <= self.limit
-            or input_batch.num_draft_tokens
-            or logits.shape != (n, self.logits.shape[1])
-            or input_batch.expanded_idx_mapping is not input_batch.idx_mapping
-            or (ids < 0).any()
-            or not self.eligible[ids].all()
-            or base.get_logprobs_dims(ids) is not None
-            or torch.cuda.is_current_stream_capturing()
-        ):
+        if logits.shape != (n, self.logits.shape[1]) or not self._eligible(input_batch):
             return base(logits, input_batch)
         rows = _bucket(n, self.limit)
         flash = base.use_flashinfer and not base.sampling_states.any_explicit_seed(ids)
         graph, out = self.graphs[rows, flash]
         idx = input_batch.idx_mapping
         decode = not input_batch.has_prefill and input_batch.num_tokens == n
-        self.stage_sampling_rows(
-            idx, input_batch.positions[:n] if decode else input_batch.positions[input_batch.logits_indices]
-        )
-        self.logits[:n].copy_(logits)
-        graph.replay()
-        if flash:
+        prepared = getattr(input_batch, "prepared", None)
+        if not decode or prepared is None or prepared.sampler is not self:
+            self.stage_sampling_rows(
+                idx, input_batch.positions[:n] if decode else input_batch.positions[input_batch.logits_indices]
+            )
+        native = self.native.batches.get(n) if flash and self.native is not None else None
+        if native is not None:
+            sampled, snapshot = native.draw(logits)
+        else:
+            self.logits[:n].copy_(logits)
+            graph.replay()
+        if native is None and flash:
             # Preserve FlashInfer RNG consumption for non-power-of-two batches.
             k, p = out
             sampled = flashinfer_sample(self.logits[:n], k[:n], p[:n]).to(torch.int64)
-        else:
+        elif native is None:
             # The runner copies tokens asynchronously. A later bucket can
             # overwrite a shared graph pool even before that copy finishes.
             sampled = out[:n].clone()
-        if decode:
-            # No partial prefills or drafts. post_update only reads these.
-            count, rejected = self.ones[:n], self.zeros[:n]
-        else:
-            count, rejected = get_num_sampled_and_rejected(
-                input_batch.seq_lens.new_ones(n),
-                input_batch.seq_lens,
-                input_batch.cu_num_logits,
-                idx,
-                base.req_states.prefill_len.gpu,
+        count, rejected = self._counts(input_batch, decode)
+        if native is not None:
+            return StagedSamplerOutput(
+                sampled,
+                None,
+                None,
+                count,
+                rejected,
+                sampled_token_ids_cpu=snapshot,
+                decode_update=native.update if decode else None,
             )
         return SamplerOutput(sampled.view(-1, 1), None, None, count, rejected)

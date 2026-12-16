@@ -656,6 +656,11 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         self._send_side_request_payload[req_id] = merged
         return cast(OmniPayload, dict(merged))
 
+    def has_local_stage_payloads(self) -> bool:
+        """Check once per scheduled batch on a source stage with no receiver."""
+        with self._lock:
+            return bool(self._local_stage_payload_cache)
+
     def pop_local_stage_payload(self, req_id: str) -> Any:
         """Hand one accumulated delta to the model and acknowledge its rows.
 

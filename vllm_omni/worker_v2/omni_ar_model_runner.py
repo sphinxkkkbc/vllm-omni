@@ -20,10 +20,12 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     get_ep_all2all_manager,
 )
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, KVConnectorOutput, ModelRunnerOutput
@@ -31,6 +33,7 @@ from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
+from vllm.v1.worker.utils import get_uniform_decode_token_count
 from vllm.v1.worker.workspace import use_workspace_lane
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_qwen3_omni_resumable
@@ -45,9 +48,10 @@ from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
 from vllm_omni.worker.action_capture import encode_action_capture_step
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_routing
+from vllm_omni.worker_v2.decode_inputs import DecodeBatch, DecodeGraph, DecodeInputs, PreparedInputs, scheduled_rows
 from vllm_omni.worker_v2.mooncake_capture import snapshot_mooncake_output
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
-from vllm_omni.worker_v2.omni_sampler import sample_with_output
+from vllm_omni.worker_v2.omni_sampler import StagedSamplerOutput, sample_with_output
 from vllm_omni.worker_v2.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot, pack_output_snapshot
 from vllm_omni.worker_v2.streaming_audio import StreamingAudioSnapshot
 from vllm_omni.worker_v2.warmup import is_warmup_request
@@ -174,6 +178,253 @@ def _client_multimodal_output_keys(model: object) -> tuple[str, ...]:
 class OmniARModelRunner(OmniGPUModelRunner):
     """AR stage runner. Produces per-request hidden states + multimodal outputs."""
 
+    _decode_inputs: DecodeInputs | None = None
+    cpu_prep_enabled = False
+    _sample_raw_hidden = None
+    _native_tail = False
+
+    @torch.inference_mode()
+    def capture_model(self, *, profile_only: bool = False) -> int:
+        self._decode_inputs = None
+        self.cpu_prep_enabled = False
+        self._sample_raw_hidden = None
+        self._native_tail = False
+        self._native_decode = None
+        used = super().capture_model(profile_only=profile_only)
+        if profile_only or not getattr(type(self.sampler), "supports_static_decode_inputs", False):
+            return used
+        state = self.model_state
+        if (
+            self.lora_config is None
+            and self.pcp_manager is None
+            and self.pp_handler is None
+            and self.batch_sharder is None
+            and self.num_speculative_steps == 0
+            and self.block_tables.num_kv_cache_groups
+            and state.supports_mm_inputs
+            and state.mm_pruner is None
+            and state.prompt_embeds_state is None
+            and not state.encoder_runner.is_realtime
+            and state._decode_input_embeddings is not None
+            and self.input_buffers.input_ids.numel() >= self.max_num_reqs
+        ):
+            inputs = DecodeInputs(self.max_num_reqs, self.device)
+            inputs.graph = DecodeGraph(
+                inputs,
+                self.input_buffers,
+                self.req_states,
+                self.block_tables,
+                state.encoder_runner.inputs_embeds,
+                state._decode_input_embeddings,
+                sampler=self.sampler,
+            )
+            self._decode_inputs = inputs
+            logger.info("Captured AR decode input graphs for %d batch sizes", len(inputs.graph.graphs))
+            # Only a sampler that owns an unmodified projection may run before
+            # the output adapter. Never bypass worker-side logits transforms.
+            if (
+                getattr(type(self.sampler), "sample_raw_hidden", None) is not None
+                and self.sampler.native_head is not None
+                and self.masked_token_ids is None
+                and self.dp_size == 1
+                and self.aux_output_connector is None
+                and self.fast_prefill is None
+                and not getattr(self.model, "postprocess_requires_multimodal_outputs", False)
+                and not callable(getattr(self.model, "mrv2_sampling_context", None))
+            ):
+                self._sample_raw_hidden = self.sampler.sample_raw_hidden
+                if self.sampler.native.native_tail and self._supports_native_tail():
+                    self._native_tail = True
+                    logger.info("Enabled native CosyVoice3 token snapshots and updates")
+            if getattr(self.model_config.hf_config, "cosyvoice3_cpu_prep", False) is True and self._supports_cpu_prep():
+                self.cpu_prep_enabled = True
+                logger.info("Enabled scheduled CPU input preparation for FULL AR graphs")
+                if (
+                    self._native_tail
+                    and getattr(self.model_config.hf_config, "cosyvoice3_native_decode", False) is True
+                    and self._supports_native_decode()
+                ):
+                    self._native_decode = self._replay_native_decode
+                    logger.info("Enabled paired CosyVoice3 decode graph replay")
+        return used
+
+    def _supports_native_decode(self) -> bool:
+        from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+        from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
+        from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
+
+        # Only the stock single-stage FULL replay reads exclusively the
+        # buffers populated by DecodeGraph. Other hooks can add device writes.
+        state = self.model_state
+        manager = self.cudagraph_manager
+        return (
+            type(self) is OmniARModelRunner
+            and self.vllm_config.parallel_config.tensor_parallel_size == 1
+            and (self._omni_data_plane is None or self._omni_data_plane._stage_id == 0)
+            and self.ec_connector is NO_OP_EC_CONNECTOR
+            and self.kv_connector is NO_OP_KV_CONNECTOR
+            and type(manager) is ModelCudaGraphManager
+            and manager.is_last_pp_rank
+            and not manager.use_aux_hidden_state_outputs
+            and not self.use_aux_hidden_state_outputs
+            and not self._full_graph_aux_outputs
+            and not self._kstep_frames
+            and not state.has_preprocess
+            and state.rope_state is None
+            and not getattr(self.model, "batched_gpu_staging_keys", None)
+            and not hasattr(self.model, "_last_captured_layers")
+        )
+
+    def _replay_native_decode(self, plan: PreparedInputs) -> torch.Tensor | None:
+        from vllm_omni.model_executor.models.cosyvoice3.native_sampling import can_replay_decode
+
+        batch = plan.batch
+        inputs = batch.prepared
+        manager = self.cudagraph_manager
+        assert inputs is not None and manager is not None
+        backbone = manager.graphs.get(plan.desc)
+        hidden = manager.hidden_states
+        if (
+            hidden is None
+            or inputs.sampler is not self.sampler
+            or self.main_stream != torch.cuda.current_stream(self.device)
+            or not can_replay_decode(inputs.graphs.get(batch.num_reqs), backbone)
+        ):
+            return None
+
+        # No per-row model preprocessing on this path. Still clear any
+        # previous step error and preserve the runner's pre-forward hooks.
+        self.model_state.run_preprocess(batch, {}, self.req_states, self._dispatch_mtp_batch_descriptor)
+        self.eplb.prepare_forward(self.model_config, batch.num_tokens)
+        self.kv_connector.pre_forward(plan.output)
+        get_offloader().sync_prev_onload()
+        inputs.replay(batch.idx_mapping_np, backbone=backbone)
+        return hidden[: plan.desc.num_tokens]
+
+    def _supports_native_tail(self) -> bool:
+        from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+        # Only the standard token-only talker attaches independent prompt
+        # conditioning. Other adapters may read request state before update.
+        return (
+            type(self.model_state) is OmniModelState
+            and self.model_config.model_stage == "cosyvoice3_talker"
+            and self.model_config.async_chunk
+            and not self.model.omni_pooler_payload_include_hidden
+            and not self.model_state._has_mtp
+            and not self.model_state.has_postprocess
+            and not self.check_ep_fault
+            and self.vllm_config.kv_transfer_config is None
+            and not _client_multimodal_output_keys(self.model)
+            and not getattr(self.model, "publishes_sampled_embeddings", False)
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+            and self.decode_query_len == 1
+        )
+
+    def _supports_cpu_prep(self) -> bool:
+        from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilder
+
+        from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+        # For these FULL graphs the replay-time builder only returns views of
+        # captured inputs. Other builders can populate persistent GPU buffers.
+        return (
+            self.dp_size == 1
+            and self.decode_query_len == 1
+            and not self.is_encoder_decoder
+            and self.fast_prefill is None
+            and self.model_config.rswa_window is None
+            and type(self.model_state) is OmniModelState
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+            and self.model_state.mm_prefix_ranges is None
+            and all(
+                group.kernel_block_size is None
+                and all(type(builder) is TritonAttentionMetadataBuilder for builder in group.metadata_builders)
+                for groups in self.attn_groups
+                for group in groups
+            )
+        )
+
+    @torch.inference_mode()
+    def prepare_cpu_inputs(self, output: SchedulerOutput) -> PreparedInputs | None:
+        """Plan from the real schedule while sampling still owns the worker."""
+        if (
+            not output.total_num_scheduled_tokens
+            or output.scheduled_spec_decode_tokens
+            or output.has_structured_output_requests
+            or self._decode_inputs is None
+        ):
+            return None
+        state, computed = scheduled_rows(output, self.req_states)
+        n = len(state.req_ids)
+        longest = max(output.num_scheduled_tokens.values())
+        uniform = get_uniform_decode_token_count(n, state.num_tokens, longest, state.decode_graph_eligible)
+        tokens, bound = self._adjust_dispatch_token_count(state, state.num_tokens, longest)
+        desc, _ = self._dispatch_batch_descriptor(
+            num_reqs=n,
+            num_toks=tokens,
+            uniform_tok_count=uniform,
+            num_active_loras=0,
+            use_eager=False,
+            max_query_len=bound,
+            allow_skip_drafts=output.skip_drafts,
+        )
+        if desc.cg_mode != CUDAGraphMode.FULL:
+            return None
+        plan = self._decode_inputs.plan(output, state, desc, self.input_buffers, computed)
+        if (
+            plan is not None
+            and self._native_decode is not None
+            and not output.scheduled_new_reqs
+            and not output.finished_req_ids
+            and not output.preempted_req_ids
+        ):
+            # Slot parameters are immutable until the next admission. Only
+            # precheck these CPU arrays; grammar and stream checks stay live.
+            plan.batch.native_rows_ready = not self.prompt_logprobs_worker.uses_prompt_logprobs[
+                state.idx_mapping_np
+            ].any() and self.sampler.native_rows_eligible(plan.batch)
+        return plan
+
+    def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras):
+        plan = self._prepared_inputs
+        if plan is not None and plan.state is batch_req_state:
+            return plan.submit(self.input_buffers, self.req_states)
+        if (
+            getattr(type(self.sampler), "supports_static_decode_inputs", False)
+            and not batch_req_state.has_prefill
+            and batch_req_state.num_tokens == len(batch_req_state.req_ids)
+            and not scheduler_output.scheduled_spec_decode_tokens
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+            and self.num_speculative_steps == 0
+            and self.pcp_manager is None
+            and self.fast_prefill is None
+            and self.model_config.rswa_window is None
+            and self.batch_sharder is None
+            and self.pp_handler is None
+        ):
+            if self._decode_inputs is None:
+                self._decode_inputs = DecodeInputs(self.max_num_reqs, self.device)
+            return self._decode_inputs.prepare_inputs(
+                batch_req_state,
+                batch_desc,
+                self.input_buffers,
+                self.req_states,
+                scheduler_output.has_structured_output_requests,
+                replay=batch_desc.cg_mode == CUDAGraphMode.FULL and not scheduler_output.scheduled_encoder_inputs,
+            )
+        return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
+
+    def prepare_attn(self, input_batch):
+        if isinstance(input_batch, DecodeBatch) and input_batch.prepared is not None:
+            return input_batch.prepared.attention(input_batch)
+        return super().prepare_attn(input_batch)
+
+    def _get_mm_embeddings(self, scheduled_encoder_inputs, input_batch):
+        if isinstance(input_batch, DecodeBatch) and input_batch.prepared is not None:
+            return input_batch.prepared.embeddings[: input_batch.num_tokens_after_padding]
+        return super()._get_mm_embeddings(scheduled_encoder_inputs, input_batch)
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.kv_transfer_manager: OmniKVTransferManager | None = None
@@ -257,6 +508,11 @@ class OmniARModelRunner(OmniGPUModelRunner):
         )
         state = self.execute_model_state
         if not dummy_run and state is not None and state is not previous_state:
+            # Prepare a possible next decode while this backbone runs. Only
+            # touch the private header: this step still needs its own mapping.
+            # Replay verifies the next real schedule before consuming it.
+            if self._decode_inputs is not None and self._decode_inputs.graph is not None:
+                self._decode_inputs.graph.prepare_next(state.input_batch, predict_lengths=not self.cpu_prep_enabled)
             # Preserve model-owned RoPE metadata in the actual forward order
             # before the next step exports the finished requests' KV caches.
             if callable(flush_pending_metadata):
@@ -309,9 +565,61 @@ class OmniARModelRunner(OmniGPUModelRunner):
         output = self._materialize_native_output(async_output) if materialize_native else async_output
         return self._finalize_runner_output(output, idle=False)
 
+    def _submit_native_tail(self, batch, hidden, finished, ec_output, kv_extracted):
+        # The native call advances request state. Resolve every fallback before
+        # consuming the model's per-step conditioning or launching any draw.
+        prompt = self.prompt_logprobs_worker
+        if (
+            self._hidden_state_req_ids
+            or self.omni_prefix_cache is not None
+            or self.model_state.get_request_errors() is not None
+            or prompt.token_id_scores
+            or (
+                not getattr(batch, "native_rows_ready", False)
+                and prompt.uses_prompt_logprobs[batch.idx_mapping_np].any()
+            )
+            or batch.has_structured_output_reqs
+            or self.main_stream != torch.cuda.current_stream(self.device)
+        ):
+            return None
+        native = self.sampler.native_batch(hidden, batch)
+        if native is None:
+            return None
+        # This adapter only attaches live prefill rows. Copy them directly
+        # into owned host storage on the producer, covered by the token event.
+        payload = None
+        if batch.has_prefill:
+            mm = self.model.make_omni_output(hidden).multimodal_outputs
+            if mm and self.model_config.engine_output_type != "text":
+                payload = _async_copy_mm(mm, batch.num_tokens, copy_stream=self.main_stream)
+        snapshot = native.submit_tail(hidden, self.sampler, batch)
+        self.model_state.postprocess_state(
+            batch.idx_mapping, snapshot.num_sampled, self.req_states.num_computed_tokens.gpu
+        )
+        output = OmniModelRunnerOutput(
+            req_ids=batch.req_ids,
+            kv_extracted_req_ids=kv_extracted,
+            kv_connector_output=self.kv_connector.post_forward(finished),
+            ec_connector_output=ec_output,
+        )
+        output._async_chunk = True
+        self._action_capture_step = {}
+        self._action_capture_expected_ids = set()
+        materialize = self._uses_native_output_materializer()
+        pending = _NativeTokenOutput(
+            output,
+            snapshot,
+            payload,
+            batch,
+            self.model_config,
+            None if materialize else self._finalize_native_data_plane_output,
+        )
+        self._reserve_native_data_plane_outputs(output)
+        return pending, materialize
+
     def _prepare_sampled_output(
         self, grammar_output: GrammarOutput | None, kv_extracted: list[str] | None
-    ) -> tuple[OmniAsyncOutput, bool]:
+    ) -> tuple[OmniAsyncOutput | _NativeTokenOutput, bool]:
         assert self.execute_model_state is not None
         input_batch = self.execute_model_state.input_batch
         hidden_states = self.execute_model_state.hidden_states
@@ -337,8 +645,17 @@ class OmniARModelRunner(OmniGPUModelRunner):
         self._last_aux_output = None
         multimodal_outputs = self._last_multimodal_outputs
         self._last_multimodal_outputs = None
-        snapshot_slot = None
         self._last_multimodal_snapshot_slot = None
+        sampling_output = None
+        if self._sample_raw_hidden is not None and grammar_output is None and aux is None and not multimodal_outputs:
+            if self._native_tail:
+                submitted = self._submit_native_tail(
+                    input_batch, hidden_states, finished_req_ids, ec_connector_output, kv_extracted
+                )
+                if submitted is not None:
+                    return submitted
+            sampling_output = self._sample_raw_hidden(hidden_states, input_batch)
+        snapshot_slot = None
         raw_output = self._reconstruct_raw_model_output(
             hidden_states=hidden_states,
             multimodal_outputs=multimodal_outputs,
@@ -399,10 +716,11 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 num_output_tokens=num_output_tokens,
                 **runtime_kwargs,
             )
-        with sampling_context:
-            sampling_output = sample_with_output(
-                self.sampler, self.sample, text_hidden, input_batch, self.req_states, grammar_output
-            )
+        if sampling_output is None:
+            with sampling_context:
+                sampling_output = sample_with_output(
+                    self.sampler, self.sample, text_hidden, input_batch, self.req_states, grammar_output
+                )
         sampler_output = sampling_output.sampler_output
         num_sampled, num_rejected = sampling_output.num_sampled, sampling_output.num_rejected
         if sampling_output.multimodal_outputs is not None:
@@ -607,13 +925,19 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
         # Postprocess AFTER creating async output (so copy_event is
         # recorded before postprocess, matching upstream pattern).
-        self.postprocess_sampled(
-            input_batch.idx_mapping,
-            sampler_output.sampled_token_ids,
-            num_sampled,
-            num_rejected,
-            input_batch.query_start_loc,
-        )
+        if isinstance(sampler_output, StagedSamplerOutput) and sampler_output.decode_update is not None:
+            sampler_output.decode_update.replay()
+            self.model_state.postprocess_state(
+                input_batch.idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
+            )
+        else:
+            self.postprocess_sampled(
+                input_batch.idx_mapping,
+                sampler_output.sampled_token_ids,
+                num_sampled,
+                num_rejected,
+                input_batch.query_start_loc,
+            )
         if draft_inputs is not None:
             self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
@@ -1249,6 +1573,49 @@ def _ensure_tensor_values(payload: dict[str, Any]) -> dict[str, torch.Tensor]:
     return result
 
 
+class _NativeTokenOutput(AsyncModelRunnerOutput):
+    """A submitted token step. Retain no live scheduler or graph-buffer views."""
+
+    def __init__(self, output, snapshot, payload, batch, config, finalize):
+        self.model_runner_output = output
+        self.copy_event = snapshot
+        self._finalize = finalize
+        self._payload = payload
+        if payload:
+            self._starts = batch.query_start_loc_np.copy()
+            self._lengths = np.array(batch.num_scheduled_tokens, dtype=np.int32, copy=True)
+            self._tokens = batch.num_tokens
+            self._padded = batch.num_tokens_after_padding
+            self._output_type = config.engine_output_type
+            self._partition = stage_sends_async_output(config)
+
+    def get_output(self) -> OmniModelRunnerOutput:
+        output = self.model_runner_output
+        output.sampled_token_ids = self.copy_event.read()
+        output.sampled_token_ids_materialized = True
+        if self._payload:
+            inter, client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+                self._payload,
+                self._starts,
+                self._lengths,
+                len(output.req_ids),
+                self._tokens,
+                self._padded,
+                output.req_ids,
+                self._output_type,
+            )
+            output.inter_stage_outputs = inter
+            output.pooler_output = None if self._partition else inter
+            if client:
+                output.multimodal_outputs = [
+                    _ensure_tensor_values(_async_copy_mm_value(x)) if x else {} for x in client
+                ]
+        return self._finalize(output) if self._finalize is not None else output
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.model_runner_output.kv_connector_output
+
+
 class OmniAsyncOutput(AsyncModelRunnerOutput):
     """Async D2H copy for Omni AR model outputs.
 
@@ -1327,22 +1694,43 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 # is the input tokens this step executed.
                 self._num_computed_tokens_np = np.array(computed[: self._num_reqs], dtype=np.int64, copy=True)
 
-        # Perform all D2H copies on the copy stream (non-blocking).
-        with _stream(copy_stream, main_stream):
-            copy_stream.wait_stream(main_stream)
+        # A native token-only decode already enqueued its entire snapshot on
+        # the producer. Record completion there before the separate update;
+        # avoid switching streams and inserting a redundant wait event.
+        producer_only = (
+            isinstance(sampler_output, StagedSamplerOutput)
+            and sampler_output.from_hidden
+            and sampler_output.decode_update is not None
+            and not self._need_pooler
+            and not hidden_state_slices
+            and not model_runner_output.prompt_logprobs_dict
+            and not model_runner_output.prompt_token_id_logprobs_dict
+            and pending_aux_output is None
+            and request_errors is None
+            and not check_ep_fault
+        )
+        if producer_only:
+            copy_stream = main_stream
+        with nullcontext() if producer_only else _stream(copy_stream, main_stream):
+            if not producer_only:
+                copy_stream.wait_stream(main_stream)
             pin_memory = PIN_MEMORY
 
             # Sampled token ids
-            self.sampled_token_ids_np = _async_copy_to_np(
-                sampler_output.sampled_token_ids,
-                copy_stream=copy_stream,
-                pin_memory=pin_memory,
-            )
-            self.num_sampled_tokens_np = _async_copy_to_np(
-                num_sampled_tokens,
-                copy_stream=copy_stream,
-                pin_memory=pin_memory,
-            )
+            staged = isinstance(sampler_output, StagedSamplerOutput)
+            if staged:
+                self.sampled_token_ids_np = sampler_output.sampled_token_ids_cpu.numpy()
+            else:
+                self.sampled_token_ids_np = _async_copy_to_np(
+                    sampler_output.sampled_token_ids, copy_stream=copy_stream, pin_memory=pin_memory
+                )
+            if staged and sampler_output.decode_update is not None:
+                # The single-token decode graph accepts exactly one token per row.
+                self.num_sampled_tokens_np = np.ones(num_sampled_tokens.shape, dtype=np.int32)
+            else:
+                self.num_sampled_tokens_np = _async_copy_to_np(
+                    num_sampled_tokens, copy_stream=copy_stream, pin_memory=pin_memory
+                )
             self.sampling_mask_tensors = None
             if sampler_output.sampling_mask_tensors is not None:
                 self.sampling_mask_tensors = sampler_output.sampling_mask_tensors.to_cpu_nonblocking()

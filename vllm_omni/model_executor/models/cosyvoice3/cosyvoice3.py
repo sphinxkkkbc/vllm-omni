@@ -1384,7 +1384,18 @@ class CosyVoice3Model(
             from .sampler import CosyVoice3Sampler
 
             if CosyVoice3Sampler.supports(sampler):
-                return CosyVoice3Sampler(sampler, self._max_num_seqs), None
+                wrapped = CosyVoice3Sampler(sampler, self._max_num_seqs)
+                if getattr(self.config, "cosyvoice3_native_sampling", False) is True and sampler.use_flashinfer:
+                    from .native_sampling import NativeSampling
+
+                    native_step = getattr(self.config, "cosyvoice3_native_step", False) is True
+                    wrapped.native = NativeSampling(
+                        wrapped,
+                        native_tail=native_step and getattr(self.config, "cosyvoice3_native_tail", False) is True,
+                    )
+                    if native_step:
+                        wrapped.enable_native_step(self.model.llm_decoder)
+                return wrapped, None
         return None
 
     def _full_vocab_logits(self, logits: torch.Tensor) -> torch.Tensor:

@@ -236,13 +236,147 @@ fields into typed views of one host allocation. A single aligned upload at
 the end of the staging pass publishes those fields for both graph replay and
 eager fallback. New prompts start with empty penalty statistics; resumed
 requests still count generated history.
-Unseeded FlashInfer draws run outside the graph on real rows only.
+By default, unseeded FlashInfer draws run outside the graph on real rows only.
 
-Mixed CosyVoice3 embeddings can be concatenated directly into the live prefix
+### Optional overlap of sampling with scheduling
+
+For a single CUDA worker using the standard sampler graph, set
+`cosyvoice3_async_sampling: true` in the talker's `hf_overrides` to let
+EngineCore process older outputs and schedule the next batch while a dedicated
+thread submits sampling. This experimental option requires asynchronous
+scheduling with at least two batch slots. It defaults to off. Blocking calls,
+structured grammar inputs and unsupported samplers use inline sampling.
+
+`AsyncSamplingExecutor` allows one outstanding submission. It binds the
+sampling thread to the backbone's existing CUDA stream. Every subsequent
+worker RPC waits for submission, including post-update and snapshot capture,
+before reusing request slots or graph buffers. It does not wait for device
+completion. The engine thread still consumes the lazy result and attaches
+connector notifications in queue order. Shutdown joins the submitter before
+worker teardown. See `tests/engine/test_async_sampling.py` for the handoff
+and failure cases.
+
+### Preparing the next scheduled batch
+
+With asynchronous sampling enabled, `cosyvoice3_cpu_prep: true` in the
+talker's `hf_overrides` lets the engine thread prepare the next real schedule
+while the sampling thread submits the previous step. The option defaults to
+off. It requires the single-token sampler, captured decode input buffers and
+FULL Triton attention without kernel block remapping, MM prefix ranges or
+R-SWA. Other configurations use ordinary input preparation.
+
+The plan owns CPU row order, scheduled lengths, query offsets, prefill ranges
+and a graph descriptor. Its device slices are views only. The scheduler
+supplies the computed counts; resumed requests use their full prefill history.
+New requests have no assigned slot in the plan. Only after sampling submission,
+normal request admission and KV staging does the runner bind those slots and
+check the live counts. A mismatched schedule or length falls back to the
+ordinary gather and dispatch. The executor discards the plan on RPC exit,
+including on failure.
+
+Decode replays its input graph with the current block counts. Mixed batches
+reuse constant one-logit offsets and run the upstream prefill, position and
+sampled-token kernels with live request buffers. Both paths refresh KV rows
+and slot mappings. These FULL graphs use the captured Triton metadata views;
+there is no eager forward or drafter to consume a new Python metadata object.
+`tests/worker_v2/test_omni_ar_model_runner.py` and its CUDA counterpart
+compare reordered, partial-prefill and reused rows to the upstream runner.
+
+### Optional native sampling submission
+
+For the standard CosyVoice3 sampler with `cosyvoice3_sampler_graph: true`
+and FlashInfer enabled, set `cosyvoice3_native_sampling: true` in the talker's
+`hf_overrides` to test native submission. This option defaults to off. It can
+be used independently of the sampling thread. It requires NVIDIA CUDA, a
+C++ compiler, Ninja, CUDA development headers, PyTorch with
+`CUDAGraph.raw_cuda_graph_exec()` and FlashInfer with tensor seed and offset
+inputs. The worker builds the extension on first use.
+
+Each live row count up to 32 has a graph for logit processing and the
+unseeded top-k/top-p draw. Larger batches and explicitly seeded draws use
+the existing sampler path. At capture time a private generator measures the
+installed FlashInfer draw's RNG increment. At replay the C++ binding releases
+the GIL, reserves that increment under the default generator's mutex, uploads
+the seed and offset, copies the logits and launches the graph on the current
+stream. Each call owns its device result and pinned CPU token snapshot.
+The output stream waits for that producer stream before recording the copy
+event. The consumer waits for the event before reading the snapshot.
+
+Pure decode replays a separate update graph after output capture, then calls
+`postprocess_state` as usual. Mixed batches retain the upstream per-row
+prefill counts and update kernel. The CUDA parity test in
+`tests/model_executor/models/cosyvoice3/test_sampler_graph.py` checks the
+random state, token snapshots and request state across row changes.
+
+`cosyvoice3_native_step: true` additionally opts into native submission from
+the raw talker hidden states. It requires native sampling, the standard
+bias-free speech head and the single-worker decode input graph path. The
+talker output adapter attaches conditioning without changing the hidden
+states. The worker can therefore submit the projection before that adapter,
+but still processes live conditioning and snapshots before updating requests.
+One GIL release covers row selection, the ATen linear projection in the
+original dtype, RNG reservation, sampling and both token snapshots. Prepared
+decode uses the live prefix; other batches gather the current logits indices
+and positions. Grammar, worker masks, explicit seeds and unsupported sampler
+features retain ordinary sampling. For token-only decode the completion event
+is recorded directly on the producer stream before replaying the update.
+
+With `cosyvoice3_native_step` enabled, `cosyvoice3_native_tail: true` also
+submits the token snapshots, completion event and state update under the
+same GIL release. This is opt-in for the single-worker standard async-chunk
+talker. Each result owns a blocking CUDA event and pinned token storage.
+Decode reuses immutable counts and offsets. Mixed steps read the current
+prefill lengths and sequence lengths, snapshot counts and copy live query
+offsets into a separate update graph. With one logit per row, partial
+prefills keep zero tokens, reject zero and advance by their query length.
+The producer snapshots independent conditioning before the event. The
+materializer waits on that event and splits the saved payload using owned
+metadata. Request reservation and `postprocess_state` still precede worker
+handoff. Prompt scoring, hidden-state requests, prefix-cache rewrites and
+unsupported features retain the general output path. The CUDA replay test
+also changes prefill storage, accepted rows and query offsets between calls.
+
+### Decode input graphs
+
+`cosyvoice3_native_decode: true` opts into paired replay with scheduled CPU
+preparation and the native tail enabled. The single-worker Stage 0 talker
+uses this path only for a bound, single-token FULL decode plan. Request
+lifecycle and staged KV writes complete before replay. The input graph
+prepares embeddings, attention buffers and sampling rows. PyTorch replays
+that graph and the current Backbone graph under one GIL release, on the
+producer stream. The runner preserves offloader synchronization, dirty KV
+rows and the manager's padded hidden-state view. Graph hooks, auxiliary
+outputs, active connectors, additional model input writes and unsupported
+graph layouts retain ordinary replay. A failed launch propagates directly.
+
+On stable slots the CPU plan also checks seed, sampling and scoring options.
+Admission, completion and preemption invalidate that check. Stream, capture,
+grammar and hidden-state checks still run at submission. CPU planning never
+consumes RNG or publishes an output.
+
+For pure single-token decode, the runner reuses immutable logit offsets and
+local positions. A single kernel reads the current schedule's slot mapping
+and the preceding step's GPU state, writes the mapping and token inputs,
+and pads the attention metadata in the capture buffers. Unless scheduled CPU
+preparation applies, mixed, speculative, partitioned and sharded batches use
+the upstream input builder. Mixed
+CosyVoice3 embeddings can be concatenated directly into the live prefix
 of the runner's input buffer; the padded tail is not an output row.
 For the standard sampler graph configuration, the talker keeps prompt
 features, speaker vectors and reference lengths on the CPU for chunk output.
 Only the reference speech IDs are needed for embedding on the accelerator.
+
+For eligible FULL batches the runner captures a separate decode input graph
+covering token preparation, upstream block-table gathering, slot mapping,
+speech embedding and the sampler's row and position copies. It reads the
+actual sampled tokens and computed positions
+from request state in stream order. After submitting the previous backbone
+the runner can predict CPU length bounds (when scheduled CPU preparation is
+disabled) and stage a provisional row order
+and block counts. The next schedule is authoritative: different counts,
+reordering, or a change in batch size refreshes the corresponding inputs.
+The preview never advances request state or writes the active batch's inputs.
+Uncaptured sizes use the ordinary single-token preparation path.
 
 ## Request-local model errors
 

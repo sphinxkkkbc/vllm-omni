@@ -423,6 +423,12 @@ class StageEngineCoreProc(EngineCoreProc):
             # default sampling extra_args.
             maybe_apply_cfg_scheduler_patches(kwargs.get("vllm_config"))
 
+            if kwargs.get("executor_class") is UniProcExecutor and vllm_config is not None:
+                from vllm_omni.engine.async_sampling import AsyncSamplingExecutor, use_async_sampling
+
+                if use_async_sampling(vllm_config):
+                    kwargs["executor_class"] = AsyncSamplingExecutor
+
             # When parallel stage init is enabled, wrap this driver's executor
             # so its memory-mutating phases (load / KV alloc / capture) hold a
             # per-device LOCK_SH and its profiling measurement holds LOCK_EX.

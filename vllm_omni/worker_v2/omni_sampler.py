@@ -22,6 +22,19 @@ StandardSample = Callable[
 ]
 
 
+@dataclass(slots=True, kw_only=True)
+class StagedSamplerOutput(SamplerOutput):
+    """A producer-stream token snapshot and an optional deferred state update.
+
+    The copy stream waits on the producer before recording its completion event.
+    An update graph must run on the producer only after capturing that snapshot.
+    """
+
+    sampled_token_ids_cpu: torch.Tensor
+    decode_update: torch.cuda.CUDAGraph | None
+    from_hidden: bool = False
+
+
 @dataclass
 class OmniSamplingOutput:
     sampler_output: SamplerOutput

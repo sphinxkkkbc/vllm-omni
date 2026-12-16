@@ -521,8 +521,11 @@ class OmniModelState(DefaultModelState):
         if self._supports_prefill_token_ranges and input_batch.has_prefill:
             # Each entry describes the prefill prefix of one unpadded row.
             # A zero-length range leaves decode tokens out of the ID guard.
-            starts, _, counts = self._prefill_counts(input_batch)
-            kwargs["prefill_token_ranges"] = list(zip(starts[:-1].tolist(), (starts[:-1] + counts).tolist()))
+            ranges = getattr(input_batch, "prefill_ranges", None)
+            if ranges is None:
+                starts, _, counts = self._prefill_counts(input_batch)
+                ranges = list(zip(starts[:-1].tolist(), (starts[:-1] + counts).tolist()))
+            kwargs["prefill_token_ranges"] = ranges
         elif self._supports_prefill_token_mask:
             kwargs["prefill_token_mask"] = self._build_prefill_token_mask(input_batch)
         if mm_embeds:

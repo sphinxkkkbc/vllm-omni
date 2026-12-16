@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import inspect
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -66,6 +66,7 @@ if TYPE_CHECKING:
 
     from vllm_omni.distributed.weight_sharing.adapters import WeightSharingAdapter
     from vllm_omni.outputs import OmniModelRunnerOutput
+    from vllm_omni.worker_v2.decode_inputs import PreparedInputs
     from vllm_omni.worker_v2.native_output_worker import NativeOutputWorker
 
 logger = init_logger(__name__)
@@ -116,6 +117,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     _native_output_materializer: NativeOutputWorker | None
     model_state: OmniModelState
     _mm_rng_state: MMRequestRNGState | None = None
+    _prepared_inputs: PreparedInputs | None = None
+    _native_decode: Callable[[PreparedInputs], torch.Tensor | None] | None = None
     # Request IDs that opted into last-layer hidden-state return (RL teacher
     # rollouts). Tracked in add_requests; only these rows pay the copy.
     _hidden_state_req_ids: set[str] | None = None
@@ -457,6 +460,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     ) -> None:
         plane = getattr(self, "_omni_data_plane", None)
         if plane is None:
+            return
+        if self._native_decode is not None and not plane.has_local_stage_payloads():
             return
         gpu_keys: set[tuple[str, str]] = getattr(self.model, "gpu_resident_buffer_keys", set())
         for req_id in scheduler_output.num_scheduled_tokens:
@@ -1051,31 +1056,43 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 )
 
         num_reqs = len(scheduler_output.num_scheduled_tokens)
-        num_toks = scheduler_output.total_num_scheduled_tokens
-        max_query_len = max(scheduler_output.num_scheduled_tokens.values())
-        batch_req_state, uniform_tok_count = self.gather_batch_req_state(scheduler_output, dummy_run)
-        num_toks, max_query_len = self._adjust_dispatch_token_count(batch_req_state, num_toks, max_query_len)
         num_active_loras = 0
-        if self.lora_config:
-            req_ids = list(scheduler_output.num_scheduled_tokens.keys())
-            num_active_loras = get_num_active_loras_for_dispatch(
-                self.lora_config,
-                self.lora_state,
-                req_ids,
-                dummy_run,
+        plan = self._prepared_inputs
+        if plan is not None and not dummy_run and not is_profile and plan.bind(scheduler_output, self.req_states):
+            batch_req_state, batch_desc = plan.state, plan.desc
+            if self._native_decode is not None and intermediate_tensors is None and plan.batch.prepared is not None:
+                hidden = self._native_decode(plan)
+                if hidden is not None:
+                    self._last_aux_output = self._last_multimodal_outputs = None
+                    self._save_execution(scheduler_output, plan.batch, hidden)
+                    return None
+            dp_sync = max_query_len = None
+            skip_compiled = False
+        else:
+            plan = None
+            num_toks = scheduler_output.total_num_scheduled_tokens
+            max_query_len = max(scheduler_output.num_scheduled_tokens.values())
+            batch_req_state, uniform_tok_count = self.gather_batch_req_state(scheduler_output, dummy_run)
+            num_toks, max_query_len = self._adjust_dispatch_token_count(batch_req_state, num_toks, max_query_len)
+            if self.lora_config:
+                req_ids = list(scheduler_output.num_scheduled_tokens.keys())
+                num_active_loras = get_num_active_loras_for_dispatch(
+                    self.lora_config,
+                    self.lora_state,
+                    req_ids,
+                    dummy_run,
+                )
+            # Dynamic cross-attention cache updates require eager execution.
+            skip_compiled = self.is_encoder_decoder and bool(scheduler_output.scheduled_encoder_inputs)
+            batch_desc, dp_sync = self._dispatch_batch_descriptor(
+                num_reqs=num_reqs,
+                num_toks=num_toks,
+                uniform_tok_count=uniform_tok_count,
+                num_active_loras=num_active_loras,
+                use_eager=is_profile or skip_compiled,
+                max_query_len=max_query_len,
+                allow_skip_drafts=scheduler_output.skip_drafts,
             )
-        # Encoder-decoder models: disable compilation when encoder inputs
-        # are scheduled (dynamic cross-attention cache updates).
-        skip_compiled = self.is_encoder_decoder and bool(scheduler_output.scheduled_encoder_inputs)
-        batch_desc, dp_sync = self._dispatch_batch_descriptor(
-            num_reqs=num_reqs,
-            num_toks=num_toks,
-            uniform_tok_count=uniform_tok_count,
-            num_active_loras=num_active_loras,
-            use_eager=is_profile or skip_compiled,
-            max_query_len=max_query_len,
-            allow_skip_drafts=scheduler_output.skip_drafts,
-        )
 
         if batch_desc.num_tokens == 0:
             empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -1182,7 +1199,9 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         # pad request/token metadata to the model-owned unified graph bucket.
         runner_assisted_full_attn = runner_assisted_request is not None
         runner_assisted_capture = runner_assisted_request is not None and runner_assisted_request.for_cudagraph_capture
-        if not (dummy_run and skip_attn_for_dummy_run):
+        # A validated FULL Triton plan has no eager forward or drafter reading
+        # Python metadata. KV gathering and slot mapping still ran above.
+        if plan is None and not (dummy_run and skip_attn_for_dummy_run):
             assert slot_mappings is not None
             slot_mappings_by_layer = build_slot_mappings_by_layer(slot_mappings, self.kv_cache_config)
             assert block_tables is not None
@@ -1359,6 +1378,31 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         ):
             self.model_state.run_postprocess(hidden_states, input_batch)
 
+        self._save_execution(
+            scheduler_output,
+            input_batch,
+            hidden_states,
+            attn_metadata=attn_metadata,
+            slot_mappings_by_layer=slot_mappings_by_layer,
+            draft_aux_hidden_states=draft_aux_hidden_states,
+            dp_sync=dp_sync,
+            ec_connector_output=ec_connector_output,
+        )
+        return None
+
+    def _save_execution(
+        self,
+        scheduler_output: SchedulerOutput,
+        input_batch: InputBatch,
+        hidden_states: torch.Tensor,
+        *,
+        attn_metadata=None,
+        slot_mappings_by_layer=None,
+        draft_aux_hidden_states=None,
+        dp_sync=None,
+        ec_connector_output=None,
+    ) -> None:
+        assert isinstance(hidden_states, torch.Tensor)
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
             attn_metadata=attn_metadata,
@@ -1371,9 +1415,6 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             cudagraph_stats=None,
             num_spec_tokens_to_schedule=self._num_spec_tokens_to_schedule(scheduler_output, dp_sync),
         )
-
-        assert isinstance(hidden_states, torch.Tensor)
-        return None
 
     def _full_graph_step_output(self, batch_desc, *, model_inputs, input_batch):
         """Platform hook for FULL-graph replay; None keeps the stock replay."""

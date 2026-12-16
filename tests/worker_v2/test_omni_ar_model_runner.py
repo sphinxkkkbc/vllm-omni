@@ -18,10 +18,215 @@ from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 
 import vllm_omni.worker_v2.omni_ar_model_runner as omni_ar_model_runner
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot
+from vllm_omni.worker_v2.decode_inputs import DecodeSchedule
 from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, OmniAsyncOutput
 from vllm_omni.worker_v2.output_snapshot import pack_output_snapshot
 
 pytestmark = [pytest.mark.core_model]
+
+
+@pytest.mark.cpu
+def test_decode_preview_revalidates_scheduler_and_preserves_inflight_lengths():
+    blocks = np.array([[3, 2, 1, 0], [4, 2, 3, 0]], dtype=np.int32)
+    plan = DecodeSchedule(4, blocks)
+    slots = np.array([2, 0], dtype=np.intp)
+    assert plan.update(slots, blocks)
+    assert not plan.update(slots.copy(), blocks.copy())
+    # In-place mutations are common: the preview must own its snapshot.
+    slots[:] = [0, 2]
+    assert plan.update(slots, blocks)
+    blocks[1, 2] += 1
+    assert plan.update(slots, blocks)
+    np.testing.assert_array_equal(plan.rows[0, :2], [0, 2])
+    np.testing.assert_array_equal(plan.rows[1:], blocks)
+    assert plan.update(slots[:1], blocks)
+
+    batch = SimpleNamespace(
+        num_computed_tokens_np=np.array([11, 0], dtype=np.int32),
+        num_scheduled_tokens=np.array([1, 7], dtype=np.int32),
+    )
+    plan.predict_lengths(batch)
+    first = plan.predicted_upper(np.array([12, 7]), 4)
+    assert first.tolist() == [13, 8, 0, 0]
+    assert plan.predicted_upper(np.array([7, 12]), 4) is None
+    assert plan.predicted_upper(np.array([12]), 1) is None
+    assert plan.predicted_upper(np.array([12, 0]), 2) is None
+    batch.num_computed_tokens_np[:] = [12, 7]
+    batch.num_scheduled_tokens[:] = 1
+    plan.predict_lengths(batch)
+    assert plan.predicted_upper(np.array([13, 8]), 2).tolist() == [14, 9]
+    assert first.tolist() == [13, 8, 0, 0]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("fresh", [True, False])
+def test_scheduled_cpu_inputs_match_upstream_after_reordering_and_reuse(fresh):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_omni.worker_v2.decode_inputs import DecodeInputs
+
+    runner = object.__new__(OmniARModelRunner)
+    runner.decode_query_len, runner.use_pp, runner.pcp_manager = 1, False, None
+    device = torch.device("cpu")
+    runner.input_buffers = InputBuffers(4, 16, device)
+    inputs = runner._decode_inputs = DecodeInputs(4, device)
+    mapping = torch.full((4,), 99)
+    inputs.graph = SimpleNamespace(mapping=mapping, graphs={2: object()})
+    req = runner.req_states = SimpleNamespace(
+        req_id_to_index={"a": 2, "b": 3, "c": 0},
+        prefill_len=SimpleNamespace(np=np.array([3, 0, 1, 2], dtype=np.int32)),
+        num_computed_tokens_np=np.array([4, 0, 2, 6], dtype=np.int32),
+    )
+    output = SimpleNamespace(
+        num_scheduled_tokens={"a": 3, "b": 1} if fresh else {"c": 1, "b": 1},
+        total_num_scheduled_tokens=4 if fresh else 2,
+        scheduled_new_reqs=[SimpleNamespace(req_id="a", num_computed_tokens=2, prefill_token_ids=list(range(7)))]
+        if fresh
+        else [],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["b"] if fresh else ["c", "b"], num_computed_tokens=[7] if fresh else [5, 7]
+        ),
+        scheduled_spec_decode_tokens={},
+        has_structured_output_requests=False,
+        scheduled_encoder_inputs={},
+        skip_drafts=False,
+        preempted_req_ids={"a"} if fresh else None,
+        finished_req_ids={"c"} if fresh else set(),
+    )
+    dispatches = []
+
+    def dispatch(**kwargs):
+        dispatches.append(kwargs)
+        return SimpleNamespace(num_reqs=4, num_tokens=4, cg_mode=CUDAGraphMode.FULL), None
+
+    runner._dispatch_batch_descriptor = dispatch
+    runner._native_decode = runner._replay_native_decode
+    runner.sampler = SimpleNamespace(native_rows_eligible=lambda batch: True)
+    runner.prompt_logprobs_worker = SimpleNamespace(uses_prompt_logprobs=np.zeros(4, dtype=bool))
+    plan = runner.prepare_cpu_inputs(output)
+    assert plan is not None
+    assert plan.batch.native_rows_ready is (not fresh)
+    assert mapping.tolist() == [99] * 4
+    assert req.req_id_to_index == {"a": 2, "b": 3, "c": 0}
+    assert req.num_computed_tokens_np.tolist() == [4, 0, 2, 6]
+    assert not plan.bind(object(), req)
+    if fresh:
+        assert plan.batch.idx_mapping_np.tolist() == [3, -1]
+        assert plan.batch.prefill_ranges == [(0, 0), (1, 4)]
+        req.req_id_to_index = {"a": 0, "b": 3}
+        req.prefill_len.np[0] = 7
+    req.num_computed_tokens_np[:] = [2 if fresh else 5, 0, 0, 7]
+    req.num_computed_prefill_tokens = np.minimum(req.num_computed_tokens_np, req.prefill_len.np)
+    assert plan.bind(output, req)
+    ref, uniform = GPUModelRunner.gather_batch_req_state(runner, output, False)
+    for key in ref._fields:
+        np.testing.assert_equal(getattr(plan.state, key), getattr(ref, key))
+    assert dispatches[0]["uniform_tok_count"] == uniform
+    assert dispatches[0]["max_query_len"] == (None if fresh else 1)
+    assert plan.batch.query_start_loc_np.tolist() == ([0, 1, 4, 4, 4] if fresh else [0, 1, 2, 2, 2])
+    assert plan.batch.seq_lens_cpu_upper_bound.tolist() == ([8, 5, 0, 0] if fresh else [6, 8, 0, 0])
+    if not fresh:
+        runner.prompt_logprobs_worker.uses_prompt_logprobs[3] = True
+        assert not runner.prepare_cpu_inputs(output).batch.native_rows_ready
+        output.finished_req_ids.add("a")
+        assert plan.bind(output, req)
+        assert not plan.batch.native_rows_ready
+    req.num_computed_tokens_np[3] -= 1
+    assert not plan.bind(output, req)
+    output.has_structured_output_requests = True
+    assert runner.prepare_cpu_inputs(output) is None
+
+
+@pytest.mark.cpu
+def test_native_decode_requires_plain_talker_graph_and_connectors():
+    from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+    from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
+    from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
+
+    runner = object.__new__(OmniARModelRunner)
+    manager = runner.cudagraph_manager = object.__new__(ModelCudaGraphManager)
+    manager.use_aux_hidden_state_outputs = False
+    manager.is_last_pp_rank = True
+    runner.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1))
+    runner.model = SimpleNamespace()
+    runner.model_state = SimpleNamespace(has_preprocess=False, rope_state=None)
+    runner.ec_connector, runner.kv_connector = NO_OP_EC_CONNECTOR, NO_OP_KV_CONNECTOR
+    runner._omni_data_plane = SimpleNamespace(_stage_id=0)
+    assert runner._native_decode is None and runner._supports_native_decode()
+    for obj, attr, value in (
+        (runner.model_state, "has_preprocess", True),
+        (runner.model_state, "rope_state", object()),
+        (manager, "use_aux_hidden_state_outputs", True),
+        (runner, "ec_connector", object()),
+        (runner, "kv_connector", object()),
+        (runner._omni_data_plane, "_stage_id", 1),
+        (runner.vllm_config.parallel_config, "tensor_parallel_size", 2),
+    ):
+        original = getattr(obj, attr)
+        setattr(obj, attr, value)
+        assert not runner._supports_native_decode()
+        setattr(obj, attr, original)
+    runner.model.batched_gpu_staging_keys = {("embed", "decode")}
+    assert not runner._supports_native_decode()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("fail", [False, True])
+def test_native_decode_commits_only_after_request_and_kv_updates(mocker, fail):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+    from vllm_omni.worker_v2.staged_writes import StagedWrites
+
+    runner = object.__new__(OmniARModelRunner)
+    runner._staged_writes = StagedWrites()
+    runner.model, runner.req_states = object(), object()
+    runner.encoder_cache = runner.aux_output_connector = runner.execute_model_state = None
+    order = []
+    for name in (
+        "_prefix_cache_step_begin",
+        "_prepare_native_data_plane",
+        "finish_requests",
+        "free_states",
+        "add_requests",
+        "update_requests",
+        "_sync_native_data_plane_payloads",
+    ):
+        setattr(runner, name, lambda output, name=name: order.append(name))
+    runner.block_tables = SimpleNamespace(apply_staged_writes=lambda: order.append("kv"))
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = {"a": 1}
+    output.total_num_scheduled_tokens = 1
+    output.finished_req_ids = {"old"}
+    batch = SimpleNamespace(prepared=object())
+    plan = runner._prepared_inputs = SimpleNamespace(
+        state=object(), desc=object(), batch=batch, bind=lambda schedule, req: order.append("bind") is None
+    )
+    hidden = torch.ones(2, 3)
+
+    def replay(bound):
+        assert bound is plan
+        order.append("pair")
+        if fail:
+            raise RuntimeError("backbone failed")
+        return hidden
+
+    runner._native_decode = replay
+    runner.prepare_inputs = mocker.Mock(side_effect=AssertionError("duplicate launch"))
+    if fail:
+        with pytest.raises(RuntimeError, match="backbone failed"):
+            OmniGPUModelRunner.execute_model(runner, output)
+        assert runner.execute_model_state is None
+    else:
+        OmniGPUModelRunner.execute_model(runner, output)
+        assert runner.execute_model_state.input_batch is batch
+        assert runner.execute_model_state.hidden_states is hidden
+        assert runner.execute_model_state.finished_req_ids == {"old"}
+        assert runner.execute_model_state.ec_connector_output is None
+    assert order[-5:] == ["update_requests", "_sync_native_data_plane_payloads", "kv", "bind", "pair"]
+    runner.prepare_inputs.assert_not_called()
 
 
 @pytest.mark.cpu
@@ -896,6 +1101,31 @@ def test_guard_graph_replay_for_pooler_copy(need_pooler, async_chunk) -> None:
     )
     # Non-async pooler copies must gate the next graph replay on the copy event.
     assert main_stream.wait_event.call_count == (1 if need_pooler and not async_chunk else 0)
+
+
+@pytest.mark.cpu
+def test_native_token_output_retains_mixed_conditioning_and_order(monkeypatch) -> None:
+    from vllm_omni.outputs import OmniModelRunnerOutput
+    from vllm_omni.worker_v2.omni_ar_model_runner import _NativeTokenOutput
+
+    monkeypatch.setattr(omni_ar_model_runner, "stage_sends_async_output", lambda config: True)
+    batch = SimpleNamespace(
+        query_start_loc_np=np.array([0, 1, 4]),
+        num_scheduled_tokens=np.array([1, 3]),
+        num_tokens=4,
+        num_tokens_after_padding=8,
+    )
+    snapshot = SimpleNamespace(read=MagicMock(return_value=[[17], []]))
+    payload = {"embed": {"speech_token": [None, torch.tensor([[1, 2, 3]])]}}
+    output = OmniModelRunnerOutput(req_ids=["decode", "prefill"])
+    pending = _NativeTokenOutput(output, snapshot, payload, batch, SimpleNamespace(engine_output_type="audio"), None)
+    batch.query_start_loc_np[:] = 0
+    batch.num_scheduled_tokens[:] = 0
+    snapshot.read.assert_not_called()
+    result = pending.get_output()
+    assert result.sampled_token_ids == [[17], []]
+    assert result.sampled_token_ids_materialized and result.pooler_output is None
+    assert result.inter_stage_outputs[1]["embed.speech_token"].tolist() == [[1, 2, 3]]
 
 
 @pytest.mark.cpu
