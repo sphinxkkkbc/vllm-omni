@@ -1,0 +1,25 @@
+{
+  "requested": 8,
+  "generated": 8,
+  "scored": 8,
+  "selected_prompts": 4,
+  "truncated": 0,
+  "micro_per_en": null,
+  "micro_per_zh": 0.14319433516915814,
+  "model": "m-a-p/YuE2-3B",
+  "dataset": "prompts.jsonl",
+  "dataset_revision": null,
+  "request_seed": null,
+  "extra_params": {},
+  "max_concurrency": 4,
+  "num_warmups": 0,
+  "candidates_per_prompt": 2,
+  "asr_repeats": 4,
+  "num_prompts": 4,
+  "scoring_wall_s": 109.53477410413325,
+  "workload_sha256": "9c69afa7da42b959095c5e30d90371c7ed806d197c86ebe13c749b27f699175b",
+  "asr_models": {
+    "en": "Qwen/Qwen3-ASR-1.7B",
+    "zh": "Qwen/Qwen3-ASR-1.7B"
+  }
+}
