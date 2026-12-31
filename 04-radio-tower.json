@@ -1,0 +1,13 @@
+{
+  "model": "inclusionAI/GroovaMusic",
+  "input": "[verse]\nI climbed the hill with a broken wire\nAbove the town and the factory fire\nA little red light was blinking slow\nI tuned the dial to the world below\n[chorus]\nCan you hear me from the tower\nCan you hear me through the rain\nTurn it up and give it power\nLet the signal rise again",
+  "instructions": "English alternative rock, gritty male lead, distorted guitars, punchy live drums, big anthemic chorus, 130 BPM",
+  "stream": true,
+  "stream_format": "audio",
+  "response_format": "pcm",
+  "seed": 423,
+  "extra_params": {
+    "cot": false
+  },
+  "max_new_tokens": 200
+}

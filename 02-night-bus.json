@@ -1,0 +1,13 @@
+{
+  "model": "inclusionAI/GroovaMusic",
+  "input": "[verse]\nLast bus rolling down the avenue\nI got a paper ticket torn in two\nThe driver taps a beat against the wheel\nI kick the floor with my silver heels\n[chorus]\nTake the long way home tonight\nTurn the corners into light\nLet the city sing along\nEvery stop another song",
+  "instructions": "English disco funk, bright female lead vocal, syncopated electric bass, dry claps, crisp rhythm guitar, 116 BPM",
+  "stream": true,
+  "stream_format": "audio",
+  "response_format": "pcm",
+  "seed": 421,
+  "extra_params": {
+    "cot": false
+  },
+  "max_new_tokens": 200
+}

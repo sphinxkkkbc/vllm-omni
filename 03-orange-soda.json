@@ -1,0 +1,13 @@
+{
+  "model": "inclusionAI/GroovaMusic",
+  "input": "[verse]\n橘子汽水冒着泡\n你把冰块偷偷倒\n午后的蝉没完没了\n我一抬头你在笑\n[chorus]\n夏天是一颗糖\n融化在你的手掌\n我把单车停在老地方\n等你一起追夕阳",
+  "instructions": "Mandarin female vocal, sparkling city pop, electric piano, catchy vocal hook, bright summer groove, 104 BPM",
+  "stream": true,
+  "stream_format": "audio",
+  "response_format": "pcm",
+  "seed": 422,
+  "extra_params": {
+    "cot": false
+  },
+  "max_new_tokens": 200
+}

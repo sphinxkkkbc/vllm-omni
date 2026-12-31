@@ -1,0 +1,13 @@
+{
+  "model": "inclusionAI/GroovaMusic",
+  "input": "[verse]\n我把纸船放进小河\n它带着红色的邮戳\n桥下的风轻轻问我\n你要把信寄给哪个\n[chorus]\n顺着水呀慢慢走\n过了石桥向左拐\n有个扎着辫子的女孩\n还在等那封信来",
+  "instructions": "Mandarin acoustic folk, warm male voice, fingerpicked guitar, soft cello, 90 BPM, vocals from the first bar",
+  "stream": true,
+  "stream_format": "audio",
+  "response_format": "pcm",
+  "seed": 420,
+  "extra_params": {
+    "cot": false
+  },
+  "max_new_tokens": 200
+}
