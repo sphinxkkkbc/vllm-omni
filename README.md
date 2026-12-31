@@ -2,7 +2,7 @@
 
 Generated with [vLLM-Omni 925e331fe](https://github.com/sphinxkkkbc/vllm-omni/commit/925e331fe66a8c7b03b16f752b5b56c595e80d66) on one RTX 3090. Four simultaneous requests used different original lyrics and styles, with ABC disabled. Each WAV contains 32 seconds of unedited stereo 48 kHz audio. Open a track to listen or download it.
 
-## [Paper Boats](https://raw.githubusercontent.com/sphinxkkkbc/vllm-omni/samples/groovamusic-925e331fe/01-paper-boats.wav)
+## [Paper Boats](https://cdn.jsdelivr.net/gh/sphinxkkkbc/vllm-omni@704a600edf4770afd3ac12a85a8e2af5c4aea432/01-paper-boats.wav)
 
 Mandarin acoustic folk, warm male voice, fingerpicked guitar, soft cello, 90 BPM, vocals from the first bar
 
@@ -21,7 +21,7 @@ Mandarin acoustic folk, warm male voice, fingerpicked guitar, soft cello, 90 BPM
 还在等那封信来
 ```
 
-## [Night Bus](https://raw.githubusercontent.com/sphinxkkkbc/vllm-omni/samples/groovamusic-925e331fe/02-night-bus.wav)
+## [Night Bus](https://cdn.jsdelivr.net/gh/sphinxkkkbc/vllm-omni@704a600edf4770afd3ac12a85a8e2af5c4aea432/02-night-bus.wav)
 
 English disco funk, bright female lead vocal, syncopated electric bass, dry claps, crisp rhythm guitar, 116 BPM
 
@@ -40,7 +40,7 @@ Let the city sing along
 Every stop another song
 ```
 
-## [Orange Soda](https://raw.githubusercontent.com/sphinxkkkbc/vllm-omni/samples/groovamusic-925e331fe/03-orange-soda.wav)
+## [Orange Soda](https://cdn.jsdelivr.net/gh/sphinxkkkbc/vllm-omni@704a600edf4770afd3ac12a85a8e2af5c4aea432/03-orange-soda.wav)
 
 Mandarin female vocal, sparkling city pop, electric piano, catchy vocal hook, bright summer groove, 104 BPM
 
@@ -59,7 +59,7 @@ Mandarin female vocal, sparkling city pop, electric piano, catchy vocal hook, br
 等你一起追夕阳
 ```
 
-## [Radio Tower](https://raw.githubusercontent.com/sphinxkkkbc/vllm-omni/samples/groovamusic-925e331fe/04-radio-tower.wav)
+## [Radio Tower](https://cdn.jsdelivr.net/gh/sphinxkkkbc/vllm-omni@704a600edf4770afd3ac12a85a8e2af5c4aea432/04-radio-tower.wav)
 
 English alternative rock, gritty male lead, distorted guitars, punchy live drums, big anthemic chorus, 130 BPM
 
